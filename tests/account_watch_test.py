@@ -28,6 +28,7 @@ os.environ.update(CPA_API_KEY="k1", CPA_MGMT_KEY="m1")
 ns = argparse.Namespace(cpa_dir=f"{D}/cpa", log_dir=f"{D}/logs", state_dir=f"{D}/state", base="http://127.0.0.1:1",
                         model_regex="^gemini-", hourly_budget=10, daily_budget=24, max_requests=30, candidates=3,
                         pause=0, cooldown_wait=0, reload_wait=0, rewrite_model="", poll=1, account_poll=300,
+                        unban_check="00:00,06:00", unban_tz="Asia/Singapore",
                         notify_cmd="", no_apply=False, dry_run=False, once=None, status=False, resume=False)
 g = cg.Guard(ns)
 
@@ -53,6 +54,9 @@ MODELS = {"ag-a.json": ["flash", "hydro"], "ag-b.json": ["flash"], "ag-c.json": 
 FAIL_MODELS = [False]
 
 
+PROBE = {"status": 403, "body": '{"error": {"code": 403, "details": [{"reason": "TOS_VIOLATION"}]}}', "calls": []}
+
+
 def fake_api(method, path, payload=None, timeout=30):
     if path == "/credentials":
         return {"files": [dict(f) for f in ACC.values()]}
@@ -62,7 +66,11 @@ def fake_api(method, path, payload=None, timeout=30):
         raw = path.split("=", 1)[1]
         assert all(ch not in raw for ch in " @/·"), raw     # the id must be URL-quoted
         return {"models": [{"id": m} for m in MODELS.get(urllib.parse.unquote(raw), [])]}
-    raise AssertionError(path)
+    if path == "/requests/api-call" and method == "POST":
+        assert "$TOKEN$" in payload["header"]["Authorization"] and payload["auth_index"], payload
+        PROBE["calls"].append(payload["auth_index"])
+        return {"status_code": PROBE["status"], "body": PROBE["body"]}
+    raise AssertionError(f"{method} {path}")       # anything else (e.g. enabling a credential) is a bug
 
 
 g.api = fake_api
@@ -147,6 +155,40 @@ del ACC["d"]
 check("credential deleted: silent", poll(), [])
 check("its remembered cooldowns are gone", [k for k in g.st.d["quota_seen"] if k.startswith("kimi")], [])
 check("only hydro still out", sorted(g.st.d["all_out"]), ["antigravity|hydro"])
+
+
+# unban test at 00:00 / 06:00 Singapore time, straight to Google with the credential still disabled
+SG = cg.zoneinfo.ZoneInfo("Asia/Singapore")
+
+
+def sg(day, hh, mm):
+    return cg.datetime.datetime(2026, 12, day, hh, mm, tzinfo=SG).timestamp()
+
+
+def unban_at(ts):
+    events.clear()
+    files = [dict(f) for f in ACC.values()]
+    with contextlib.redirect_stdout(io.StringIO()):
+        g.check_unban(files, ts)
+    return sorted(events)
+
+
+ACC["e"] = {"id": "ag-e.json", "label": "e@x", "provider": "antigravity", "disabled": True, "auth_index": "idx-e",
+            "project_id": "p-e", "tos_appeal_url": "https://forms.gle/appeal", "cooldowns": []}
+ACC["k"] = {"id": "kimi-k.json", "label": "k@x", "provider": "kimi", "disabled": True, "auth_index": "idx-k",
+            "project_id": "p-k", "tos_appeal_url": "https://x/appeal", "cooldowns": []}
+g.st.d["unban_slot"] = ""
+check("00:05 still 403: silent", unban_at(sg(2, 0, 5)), [])
+check("only the suspended antigravity account was tested", PROBE["calls"], ["idx-e"])
+check("same slot again: no second test", [(unban_at(sg(2, 1, 0)), len(PROBE["calls"]))], [([], 1)])
+check("next slot missed by more than 3 hours: skipped", [(unban_at(sg(2, 9, 30)), len(PROBE["calls"]))], [([], 1)])
+PROBE["status"], PROBE["body"] = 200, '{"response": {}}'
+check("next day 00:10 passes: one push", unban_at(sg(3, 0, 10)), [("UNBAN_OK", "解封测试通过：e@x")])
+check("06:00 passes again: no repeat", unban_at(sg(3, 6, 0)), [])
+PROBE["status"], PROBE["body"] = 502, "bad gateway"
+check("unclear answer: silent, pass still remembered", [(unban_at(sg(4, 0, 0)), list(g.st.d["unban_ok"]))],
+      [([], ["ag-e.json"])])
+check("tests sent so far", [len(PROBE["calls"])], [4])
 
 print("ALL PASSED" if not failed else f"{failed} FAILED")
 sys.exit(1 if failed else 0)

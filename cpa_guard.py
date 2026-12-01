@@ -17,7 +17,9 @@ Account watch (--account-poll, every 5 minutes; independent of the probe budget 
 reads CPA's credential list and pushes once per event: an account was suspended by Google
 (CPA shows an appeal link) or is no longer suspended; an account ran out of quota for some
 models (with the reset time); every account that serves a model is out of quota, and when
-that model can be used again.
+that model can be used again. Suspended Antigravity accounts are tested at fixed times
+(--unban-check, default 00:00 and 06:00 Singapore time) with one tiny request sent straight to
+Google through CPA's management API, without enabling the credential; a pass is pushed once.
 
 Rules are only ever appended to oauth.providers.antigravity.sensitive-patterns-replace
 (GET the whole provider object, PATCH the list, GET again and require that only the list
@@ -56,6 +58,7 @@ import ssl
 import subprocess
 import sys
 import time
+import zoneinfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import find_trigger as ft  # noqa: E402
@@ -70,6 +73,10 @@ REMIND_SECONDS = 1800          # at most one "fake 429s keep coming" push per th
 RECOVER_EVERY = 60             # retry removing an unverified rule this often
 ACCOUNT_TIMEOUT = 10           # account watch: per management API request
 ACCOUNT_DEADLINE = 25          # account watch: stop reading model lists after this many seconds
+UNBAN_LATE = 3 * 3600          # an unban test missed by up to this long (guard was down) still runs
+UNBAN_TEST_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
+UNBAN_TEST_MODEL = "gemini-3-flash"
+UNBAN_TEST_UA = "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64)"
 MAX_ATTEMPTS = 3               # resumes of one parked investigation
 MAX_PENDING = 5
 MAX_RULES_PER_DAY = 3
@@ -111,7 +118,7 @@ class State:
         self.d = {"halted": None, "apply_disabled": None, "hits": [], "handled": {}, "pending": {},
                   "known": {}, "rules": [], "attempts": {}, "cap_notified": {}, "unverified": [],
                   "last_start": 0, "quiet_until": 0, "resumed_at": 0, "reminded_at": 0,
-                  "banned": {}, "quota_seen": {}, "all_out": {}}
+                  "banned": {}, "quota_seen": {}, "all_out": {}, "unban_slot": "", "unban_ok": {}}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 self.d.update(json.load(fh))
@@ -415,8 +422,8 @@ def notify_mail(kind, subject, body):
 
 NOTIFY_KINDS = {"FIXED", "FOUND", "PARTIAL", "MANUAL", "HALT", "GENUINE", "INCONCLUSIVE", "ROLLED_BACK",
                 "ROLLBACK", "PAUSE", "TEST", "DETECT", "STILL",
-                "BANNED", "UNBANNED", "QUOTA", "ALL_OUT", "RECOVERED"}
-CALM_KINDS = {"FIXED", "TEST", "DETECT", "UNBANNED", "QUOTA", "RECOVERED"}   # informational; everything else needs attention
+                "BANNED", "UNBANNED", "UNBAN_OK", "QUOTA", "ALL_OUT", "RECOVERED"}
+CALM_KINDS = {"FIXED", "TEST", "DETECT", "UNBANNED", "UNBAN_OK", "QUOTA", "RECOVERED"}   # informational; everything else needs attention
 STATUS_TITLE = {"fixed": "已自动修好", "found": "找到触发句（只报告，没改规则）", "partial": "修好了一部分",
                 "manual": "找到触发句，但没法自动处理", "genuine": "不是提示词问题（账号可能真没额度）",
                 "inconclusive": "这次没查出结果", "rolled_back": "规则没加成，已撤回", "deferred": "推迟"}
@@ -466,6 +473,16 @@ class Guard:
         self.tos_seen = None      # log names already checked for a 403 during probing
         self.next_recover = 0
         self.next_accounts = 0
+        self.unban_times, self.unban_zone = [], None
+        if getattr(a, "unban_check", "").strip():
+            try:
+                times = {tuple(int(x) for x in t.strip().split(":")) for t in a.unban_check.split(",")}
+                if not all(len(t) == 2 and 0 <= t[0] < 24 and 0 <= t[1] < 60 for t in times):
+                    raise ValueError(a.unban_check)
+                self.unban_times = sorted(times)
+                self.unban_zone = zoneinfo.ZoneInfo(a.unban_tz)
+            except (ValueError, zoneinfo.ZoneInfoNotFoundError) as exc:
+                raise SystemExit(f"--unban-check（例如 00:00,06:00）或 --unban-tz（例如 Asia/Singapore）写错了：{exc}")
 
     # ---- bookkeeping
     def event(self, kind, title, detail=""):
@@ -1071,6 +1088,7 @@ class Guard:
         self.check_bans(files)
         blocked = self.check_quota(files, now)
         self.check_all_out(files, blocked, deadline)
+        self.check_unban(files, now)       # last: twice a day it may take longer, the quota checks go first
         self.save_state()
 
     def save_state(self):
@@ -1091,19 +1109,86 @@ class Guard:
                 self.save_state()
                 state = ("CPA 里已经停用这个号。" if f.get("disabled")
                          else "CPA 里这个号还启用着，请求还会发给它再被拒：建议在管理页面停用。")
+                unban = (f"每天{self.a.unban_tz} {self.a.unban_check} 会用这个号直接向谷歌发一个测试请求（不启用它），"
+                         "测试通过再提醒。") if self.unban_times and f.get("provider") == "antigravity" else ""
                 self.event("BANNED", f"账号被谷歌停用（违反服务条款）：{account_name(f)}",
-                           f"类型 {f.get('provider') or '?'}。{state}\n申诉：{url}\n"
-                           "谷歌不再拒绝这个号以后，会再提醒一次。")
+                           f"类型 {f.get('provider') or '?'}。{state}\n申诉：{url}\n{unban}")
         current = {f["id"]: f for f in files}
         for cid in list(banned):
             f = current.get(cid)
             if f is None:
                 del banned[cid]          # credential removed from CPA
+                self.st.d["unban_ok"].pop(cid, None)
             elif not f.get("tos_appeal_url"):
                 del banned[cid]
+                self.st.d["unban_ok"].pop(cid, None)
                 self.event("UNBANNED", f"账号不再显示被停用：{account_name(f)}",
                            "CPA 不再显示谷歌的申诉链接（申诉通过或重新登录过）。"
                            + ("它在 CPA 里还是停用状态，确认能用后到管理页面启用。" if f.get("disabled") else ""))
+
+    def unban_slot(self, now):
+        """The latest scheduled test time (--unban-check in --unban-tz) at or before now."""
+        local = datetime.datetime.fromtimestamp(now, self.unban_zone)
+        slots = [datetime.datetime.combine(local.date() - datetime.timedelta(days=back), datetime.time(h, m),
+                                           tzinfo=self.unban_zone)
+                 for back in (0, 1) for h, m in self.unban_times]
+        return max(s for s in slots if s <= local)
+
+    def check_unban(self, files, now):
+        """At each scheduled time, send one tiny request straight to Google with each suspended Antigravity
+        account (CPA's /requests/api-call: the credential stays disabled, CPA routes no traffic to it).
+        403 TOS_VIOLATION = still suspended (log only); any other answer from Google that is a 2xx or 429 =
+        the service works again: push once. The guard never enables a credential itself."""
+        if not self.unban_times:
+            return
+        slot = self.unban_slot(now)
+        key = slot.strftime("%Y-%m-%d %H:%M")
+        if self.st.d["unban_slot"] == key or now - slot.timestamp() > UNBAN_LATE:
+            return
+        self.st.d["unban_slot"] = key
+        self.save_state()
+        for f in files:
+            if not f.get("tos_appeal_url") or f.get("provider") != "antigravity":
+                continue
+            name = account_name(f)
+            try:
+                result = self.unban_probe(f)
+            except ft.Abort as exc:
+                log(f"解封测试没做成：{name}（{exc}）")
+                continue
+            if result is None:
+                log(f"解封测试：{name} 还是 403 违反服务条款")
+                self.st.d["unban_ok"].pop(f["id"], None)
+            elif isinstance(result, int):
+                if f["id"] not in self.st.d["unban_ok"]:
+                    self.st.d["unban_ok"][f["id"]] = time.time()
+                    self.save_state()
+                    self.event("UNBAN_OK", f"解封测试通过：{name}",
+                               f"{self.a.unban_tz} {key} 用这个号直接向谷歌发了一个测试请求，返回 HTTP {result}，"
+                               "不再是 403 违反服务条款。\nCPA 里它还是停用的，guard 不会自己启用；"
+                               "确认后到 CPA 管理页面启用。")
+            else:
+                log(f"解封测试：{name} 结果不确定（{result}），下次再测")
+
+    def unban_probe(self, f):
+        """None = still suspended; int = HTTP status meaning the service answers again; str = unclear."""
+        if not f.get("auth_index") or not f.get("project_id"):
+            raise ft.Abort("CPA 没给出 auth_index / project_id")
+        body = {"project": f["project_id"], "model": UNBAN_TEST_MODEL, "userAgent": "antigravity",
+                "requestType": "agent", "requestId": "agent/" + hashlib.sha256(os.urandom(16)).hexdigest()[:32],
+                "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": {"maxOutputTokens": 16}}}
+        r = self.api("POST", "/requests/api-call", {
+            "auth_index": f["auth_index"], "method": "POST", "url": UNBAN_TEST_URL,
+            "header": {"Authorization": "Bearer $TOKEN$", "Content-Type": "application/json", "User-Agent": UNBAN_TEST_UA},
+            "data": json.dumps(body)}, timeout=30)
+        status = r.get("status_code") if isinstance(r, dict) else None
+        text = str(r.get("body") or "") if isinstance(r, dict) else ""
+        if status == 403 and "TOS_VIOLATION" in text:
+            return None
+        if isinstance(status, int) and (200 <= status < 300 or status == 429):
+            return status
+        return f"HTTP {status}：{text[:150]}"
 
     def check_quota(self, files, now):
         """One push per account when it newly runs out of quota (CPA cooldown with reason "quota").
@@ -1267,7 +1352,10 @@ def main():
     ap.add_argument("--rewrite-model", default="gpt-6-luna", help="把触发行翻译成中文用的模型（走 CPA，触发行放在用户消息里），默认 gpt-6-luna；可以用逗号隔开写多个，前一个连不上就用下一个；给空字符串就不处理触发行，只报告")
     ap.add_argument("--poll", type=float, default=5.0)
     ap.add_argument("--account-poll", type=float, default=300,
-                    help="每隔几秒查一次账号状态（封号、额度用完），默认 300；0 = 不查")
+                    help="每隔几秒查一次账号状态（封号、额度用完），默认 300；0 = 不查（解封测试也不做）")
+    ap.add_argument("--unban-check", default="00:00,06:00",
+                    help="每天几点测试被封的反重力号有没有解封（不启用它），逗号隔开，默认 00:00,06:00；空字符串 = 不测")
+    ap.add_argument("--unban-tz", default="Asia/Singapore", help="--unban-check 用的时区，默认 Asia/Singapore")
     ap.add_argument("--notify-cmd", default="", help="通知命令（shell），环境变量 GUARD_KIND / GUARD_TITLE / GUARD_DETAIL")
     ap.add_argument("--no-apply", action="store_true", help="只报告，不改 CPA 的规则")
     ap.add_argument("--dry-run", action="store_true", help="只分析，不发任何请求，不改状态")
@@ -1291,7 +1379,8 @@ def main():
                           "unverified_rules": g.st.d["unverified"], "budget_left": g.budget.left(),
                           "cost_per_429": g.cost, "used_1h": g.budget.used(3600), "used_24h": g.budget.used(DAY),
                           "pending": list(g.st.d["pending"]), "quiet_until": g.st.d["quiet_until"],
-                          "banned_accounts": list(g.st.d["banned"]), "models_all_out": list(g.st.d["all_out"])},
+                          "banned_accounts": list(g.st.d["banned"]), "models_all_out": list(g.st.d["all_out"]),
+                          "unban_last_check": g.st.d["unban_slot"], "unban_test_passed": list(g.st.d["unban_ok"])},
                          ensure_ascii=False, indent=1))
         return 0
     if a.resume:
