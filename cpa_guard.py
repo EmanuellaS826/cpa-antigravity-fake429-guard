@@ -316,6 +316,13 @@ def same(a, b):
     return norm(a) == norm(b)
 
 
+# Google's answer when the quota is really used up, e.g. "Individual quota reached. Please upgrade your
+# subscription ... Resets in 56h46m27s." with reason QUOTA_EXHAUSTED. The fake 429 (prompt filter) only says
+# FAKE_429_MESSAGE, without a reason.
+REAL_QUOTA = re.compile(r"Individual quota reached|QUOTA_EXHAUSTED")
+FAKE_429_MESSAGE = "Resource has been exhausted"
+
+
 def classify(path):
     """('tos', None) | ('fake429', (system, model, url, tool names)) | (None, None). Looks only at the response part."""
     try:
@@ -337,6 +344,8 @@ def classify(path):
         return None, None
     if "cooling down" in tail or "model_cooldown" in tail:
         return None, None            # CPA's own local cooldown, never reached Google
+    if REAL_QUOTA.search(tail) and FAKE_429_MESSAGE not in tail:
+        return None, None            # Google said the quota is used up; probing would only cost another 429
     try:
         url, req = ft.read_log(path)
     except ft.Abort:

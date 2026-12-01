@@ -533,7 +533,7 @@ python3 /root/find_trigger.py --log <日志路径> [--baseline <上一版>]
 
 ### 它怎么做（对着 `cpa_guard.py`）
 
-1. **只处理真的假 429**：日志里是上游的 `RESOURCE_EXHAUSTED`、不是 CPA 自己的"cooling down"、模型是反重力的（`--model-regex`），而且不是它自己发的测试请求。
+1. **只处理真的假 429**：日志里是上游的 `RESOURCE_EXHAUSTED`、不是 CPA 自己的"cooling down"、模型是反重力的（`--model-regex`），而且不是它自己发的测试请求。谷歌明说额度用完的（`Individual quota reached` 或 `QUOTA_EXHAUSTED`）直接跳过，不再发对照请求确认（2026-11-30 起；以前会多打一次 429）；同一个日志里另有一次是假 429 的固定说法 `Resource has been exhausted` 时照常处理。
 2. **429 预算**：每个 429 探测算 `1 + request-retry` 次上游命中（实测一个假 429 在上游被打两次）。默认每小时最多 10 次命中、每天最多 24 次，用完就暂停，已缩小的范围存下来，之后接着查。
 3. **先用不发 429 的办法**：对比同一个 agent 上一次通过的提示，新增行最可疑；再看第一行、`powered by`、`You are`、网址、标题。一个能直接命中的触发句，约 2 个 429（4 次上游命中）。
 4. **写规则走 CPA 的管理接口**：GET 读出 `antigravity` 下的整个配置，PATCH 写回"旧规则 + 新规则"，再读回核对：只允许规则列表变化、而且只多了这一条。读不到现有规则就不写（以后再试）；读回和预期不一致（例如 PATCH 变成了追加，或词替换没了），就**不再写任何东西、停止自动改规则**，发 MANUAL 事件写明哪里不对和备份位置，要 `--resume` 才恢复。写进去但还没验证的规则（规则和替换文字）记在状态里；有这种规则时 guard 先把它撤回，撤回之前不调查、不写新规则；程序中途崩了，下次启动也会先撤回。撤回时重新读一次当前列表，只删规则和替换文字都对得上的那一条，人在面板里加的或改过的规则不受影响。2026-11-16 在真实服务器上做过一次"原样写回"的测试：规则、词替换、`antigravity-credits` 都不变；CPA 会重写 `config.yaml`，注释的缩进会变、少了几条注释，规则内容等价。
@@ -579,6 +579,7 @@ cd tests
 python3 resume_test.py r1 '["Alpha special trigger","Bravo special trigger"]' fixtures/two_triggers.txt 8   # 预算不够时暂存再恢复
 python3 recover_test.py                                                                     # 崩溃后撤回没验证的规则
 python3 account_watch_test.py                                                               # 封号、额度用完、所有号用完、恢复、解封测试，各推一次
+python3 classify_test.py                                                                    # 额度真用完不调查，假 429 照常调查
 ```
 
 `run.sh` 的参数：名字、触发词 JSON、`normal|tos`、管理接口行为（`replace` 正常 / `ignore` 不生效 / `append` 追加 / `dropwords` 删词替换 / `timeout` 报错但已写入 / `getfail` 读失败）、系统提示文件，后面可以再接 `cpa_guard.py` 的参数。环境变量 `REWRITER=echo` 让假翻译模型原样返回（模拟翻译失败），`REWRITER=down` 让 `gpt-6-luna` 返回 502（模拟过载；其他模型的翻译请求照常回答，和真实情况一样只看系统提示）。
@@ -591,4 +592,5 @@ python3 account_watch_test.py                                                   
 - 邮件和安装脚本（2026-11-26，Debian 13、Python 3.13、CPA 8.1.2）：用本地假 SMTP 服务器（自签证书）测过 465 SSL、587 STARTTLS、多个收件人、证书不受信任时拒发、Bark 失败时 `--test-notify` 返回失败；`install.sh --check` 对真实 CPA 自动找到配置、地址、翻译模型和日志目录，管理密钥错、通知没填、翻译模型不存在都会停下并说明原因；用假 CPA 完整安装成系统服务，放进一个假 429 日志后服务自动修好并发出"发现假 429""已自动修好"两封邮件；再执行一次（升级）正常重启。没有用真实邮箱发过信。
 - 账号检查（2026-11-30，CPA 8.1.9）：`account_watch_test.py` 覆盖封号和解封、单号额度、CPA 重启忘掉冷却后不误报、模型列表读不到时不下结论、恢复、号被停用后的处理；对真实 CPA 不推送跑了一次，读出 2 个被封的号、4 个号的额度冷却和 2 个所有号都用完的模型，时间和管理页面一致，第二次检查没有重复。
 - 解封测试（2026-11-30）：测试覆盖时间点、同一时间点不重测、错过 3 小时以上不补、通过只推一次、结果不确定不推、只测反重力号、不调用任何会改账号的接口；对真实 CPA 测了两个停用中的被封号：fifth 返回 403 `TOS_VIOLATION`，主号 fabiochen826 返回 200（再用 `gemini-4-hydrogen-medium` 问一句，回答 "ok"），两个号测完都还是停用状态。
+- 额度真用完不调查（2026-11-30）：起因是当天 21:50 `gemini-4-carbon-high` 的 429 回复里写着 `Individual quota reached`，guard 还是发了一次对照请求才判定"真没额度"。`classify_test.py` 覆盖真额度、假 429、同一日志两种都有。
 - 三轮代码审查的结论和修改见 `REVIEW.md`。
