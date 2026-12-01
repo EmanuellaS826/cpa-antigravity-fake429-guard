@@ -1,5 +1,7 @@
 # CPA 反重力（Antigravity）"假 429" 处理手册
 
+> **协议**：[PolyForm Noncommercial 1.0.0](LICENSE.md)（源码公开，不是开源）。个人、非营利用途可以看、用、改、转发，转发时要带上协议和 `Required Notice` 那一行；**任何商业用途都不允许**（拿去卖、放进收费服务、公司拿来赚钱等）。想商用请先联系作者 EmanuellaS826。
+
 整理日期：2026-11-17。适用：CLIProxyAPI（下称 CPA）8.0.72～8.0.78（8.0.77、8.0.78 只确认了规则还在、服务正常，没重测触发句），用反重力 OAuth 账号对外提供 Gemini 等模型，接 Hermes、AstrBot、omp、Claude Code、Codex 这类 agent 产品。
 
 这份手册可以直接分享给朋友，里面没有任何密钥、IP 或个人信息。给 AI 维护者看的硬性规则在第 9 节，**AI 动手之前必须先读第 9 节**。

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Required Notice: Copyright EmanuellaS826 (https://github.com/EmanuellaS826/cpa-antigravity-fake429-guard)
+# PolyForm Noncommercial License 1.0.0, see LICENSE.md: noncommercial use only.
 # cpa_guard 一键安装 / 升级（在 CPA 所在的服务器上，用 root 运行）。
 #   bash install.sh           检查 → 发测试通知 → 安装并启动 systemd 服务（已装过就是升级、重启）
 #   bash install.sh --check   只检查、发测试通知，不安装
