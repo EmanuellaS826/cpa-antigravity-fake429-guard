@@ -13,6 +13,12 @@ them can get the account banned. So the guard spends a budget (see --hourly-budg
     human runs --resume;
   * after a real-quota 429 (control probe fails) nothing is probed for 30 minutes.
 
+Account watch (--account-poll, every 5 minutes; independent of the probe budget and of the halt):
+reads CPA's credential list and pushes once per event: an account was suspended by Google
+(CPA shows an appeal link) or is no longer suspended; an account ran out of quota for some
+models (with the reset time); every account that serves a model is out of quota, and when
+that model can be used again.
+
 Rules are only ever appended to oauth.providers.antigravity.sensitive-patterns-replace
 (GET the whole provider object, PATCH the list, GET again and require that only the list
 changed). A plain trigger line gets a whole-line delete regex. A line with a path, command,
@@ -32,9 +38,12 @@ Notifications: BARK_URL and/or SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, MAIL_
 """
 
 import argparse
+import datetime
+import contextlib
 import email.message
 import email.utils
 import urllib.error
+import urllib.parse
 import urllib.request
 import fcntl
 import hashlib
@@ -59,6 +68,8 @@ QUIET_SECONDS = 1800           # pause after a real-quota 429
 RETRY_PENDING = 900            # how long to wait before resuming parked work
 REMIND_SECONDS = 1800          # at most one "fake 429s keep coming" push per this many seconds
 RECOVER_EVERY = 60             # retry removing an unverified rule this often
+ACCOUNT_TIMEOUT = 10           # account watch: per management API request
+ACCOUNT_DEADLINE = 25          # account watch: stop reading model lists after this many seconds
 MAX_ATTEMPTS = 3               # resumes of one parked investigation
 MAX_PENDING = 5
 MAX_RULES_PER_DAY = 3
@@ -99,7 +110,8 @@ class State:
         self.path = path
         self.d = {"halted": None, "apply_disabled": None, "hits": [], "handled": {}, "pending": {},
                   "known": {}, "rules": [], "attempts": {}, "cap_notified": {}, "unverified": [],
-                  "last_start": 0, "quiet_until": 0, "resumed_at": 0, "reminded_at": 0}
+                  "last_start": 0, "quiet_until": 0, "resumed_at": 0, "reminded_at": 0,
+                  "banned": {}, "quota_seen": {}, "all_out": {}}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 self.d.update(json.load(fh))
@@ -112,6 +124,19 @@ class State:
             self.d["halted"], self.d["apply_disabled"] = d.get("halted"), d.get("apply_disabled")
         except (OSError, ValueError):
             pass
+
+    def reload(self):
+        """Everything as the file has it now (--resume: keep what the daemon wrote meanwhile)."""
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as fh:
+                self.d.update(json.load(fh))
+
+    @contextlib.contextmanager
+    def flag_lock(self):
+        """Held by --resume and by the account watch's saves, so neither undoes the other."""
+        with open(os.open(self.path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
 
     def save(self):
         now = time.time()
@@ -389,11 +414,35 @@ def notify_mail(kind, subject, body):
 
 
 NOTIFY_KINDS = {"FIXED", "FOUND", "PARTIAL", "MANUAL", "HALT", "GENUINE", "INCONCLUSIVE", "ROLLED_BACK",
-                "ROLLBACK", "PAUSE", "TEST", "DETECT", "STILL"}
-CALM_KINDS = {"FIXED", "TEST", "DETECT"}     # informational; everything else needs attention
+                "ROLLBACK", "PAUSE", "TEST", "DETECT", "STILL",
+                "BANNED", "UNBANNED", "QUOTA", "ALL_OUT", "RECOVERED"}
+CALM_KINDS = {"FIXED", "TEST", "DETECT", "UNBANNED", "QUOTA", "RECOVERED"}   # informational; everything else needs attention
 STATUS_TITLE = {"fixed": "已自动修好", "found": "找到触发句（只报告，没改规则）", "partial": "修好了一部分",
                 "manual": "找到触发句，但没法自动处理", "genuine": "不是提示词问题（账号可能真没额度）",
                 "inconclusive": "这次没查出结果", "rolled_back": "规则没加成，已撤回", "deferred": "推迟"}
+
+
+def parse_time(s):
+    """CPA timestamps such as 2026-12-06T05:20:12.043350712Z (nanoseconds) -> epoch seconds, or None."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?", str(s or "").strip())
+    if not m:
+        return None
+    tz = m.group(2) or "Z"
+    try:
+        off = datetime.timezone.utc if tz == "Z" else datetime.timezone(
+            (1 if tz[0] == "+" else -1) * datetime.timedelta(hours=int(tz[1:3]), minutes=int(tz[4:6])))
+        return datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=off).timestamp()
+    except (ValueError, OverflowError, OSError):      # e.g. 2026-02-30, offset out of range
+        return None
+
+
+def when(ts):
+    """Server local time, e.g. 12-02 23:02 PST."""
+    return time.strftime("%m-%d %H:%M %Z", time.localtime(ts))
+
+
+def account_name(f):
+    return str(f.get("label") or f.get("email") or f.get("id") or "?")
 
 
 # ------------------------------------------------------------------- guard
@@ -416,6 +465,7 @@ class Guard:
         self.seen = None          # log names handed to handle() (daemon mode only)
         self.tos_seen = None      # log names already checked for a 403 during probing
         self.next_recover = 0
+        self.next_accounts = 0
 
     # ---- bookkeeping
     def event(self, kind, title, detail=""):
@@ -890,13 +940,13 @@ class Guard:
                 os.remove(os.path.join(bdir, old))
 
     # ---- management API
-    def api(self, method, path, payload=None):
+    def api(self, method, path, payload=None, timeout=30):
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(self.a.base + ft.MGMT + path, data=data, method=method,
                                      headers={"Authorization": "Bearer " + self.mgmt_key,
                                               "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8") or "null")
         except urllib.error.HTTPError as exc:
             raise ft.Abort(f"管理接口 {method} {path} 返回 HTTP {exc.code}")
@@ -999,6 +1049,153 @@ class Guard:
             self.event("ROLLBACK", f"处理了 {len(rules)} 条写入后没验证过的规则：还是原样的已撤回，被人改过的保留",
                        "\n".join(r["pattern"] for r in rules))
 
+    # ---- account watch
+    def check_accounts(self):
+        """Every --account-poll seconds: suspended accounts, quota exhaustion per account and per model.
+        Runs while probes are halted too: it only reads the credential list."""
+        now = time.time()
+        if self.a.account_poll <= 0 or not self.mgmt_key or now < self.next_accounts:
+            return
+        self.next_accounts = now + self.a.account_poll
+        deadline = now + ACCOUNT_DEADLINE
+        try:
+            d = self.api("GET", "/credentials", timeout=ACCOUNT_TIMEOUT)
+        except ft.Abort as exc:
+            log(f"读账号状态失败（{exc}），{int(self.a.account_poll)} 秒后再试")
+            return
+        files = d.get("files") if isinstance(d, dict) else None
+        if not isinstance(files, list):
+            log("账号列表格式不认识，这次跳过")
+            return
+        files = [f for f in files if isinstance(f, dict) and f.get("id")]
+        self.check_bans(files)
+        blocked = self.check_quota(files, now)
+        self.check_all_out(files, blocked, deadline)
+        self.save_state()
+
+    def save_state(self):
+        """Re-read the halt flags first, under the lock --resume also takes, so a --resume run
+        meanwhile in another process is never undone."""
+        with self.st.flag_lock():
+            self.st.refresh_flags()
+            self.st.save()
+
+    def check_bans(self, files):
+        """CPA shows Google's appeal link on a credential that got 403 TOS_VIOLATION. One push per account,
+        and one more when the link is gone again (appeal accepted / signed in again)."""
+        banned = self.st.d["banned"]
+        for f in files:
+            url = f.get("tos_appeal_url")
+            if url and f["id"] not in banned:
+                banned[f["id"]] = time.time()
+                self.save_state()
+                state = ("CPA 里已经停用这个号。" if f.get("disabled")
+                         else "CPA 里这个号还启用着，请求还会发给它再被拒：建议在管理页面停用。")
+                self.event("BANNED", f"账号被谷歌停用（违反服务条款）：{account_name(f)}",
+                           f"类型 {f.get('provider') or '?'}。{state}\n申诉：{url}\n"
+                           "谷歌不再拒绝这个号以后，会再提醒一次。")
+        current = {f["id"]: f for f in files}
+        for cid in list(banned):
+            f = current.get(cid)
+            if f is None:
+                del banned[cid]          # credential removed from CPA
+            elif not f.get("tos_appeal_url"):
+                del banned[cid]
+                self.event("UNBANNED", f"账号不再显示被停用：{account_name(f)}",
+                           "CPA 不再显示谷歌的申诉链接（申诉通过或重新登录过）。"
+                           + ("它在 CPA 里还是停用状态，确认能用后到管理页面启用。" if f.get("disabled") else ""))
+
+    def check_quota(self, files, now):
+        """One push per account when it newly runs out of quota (CPA cooldown with reason "quota").
+        Returns {credential id: {model, or "*" for the whole account: reset time}} for usable accounts.
+        Cooldowns are remembered until their reset time: CPA forgets them when it restarts, and
+        learning the same one again must not count as new."""
+        seen = self.st.d["quota_seen"]
+        ids = {f["id"] for f in files}
+        for k in [k for k, r in seen.items() if r <= now or k.rpartition("|")[0] not in ids]:
+            del seen[k]
+        blocked = {}
+        for f in files:
+            if f.get("disabled") or f.get("tos_appeal_url"):
+                continue
+            fresh = []
+            for c in f.get("cooldowns") or []:
+                if not isinstance(c, dict) or c.get("reason") != "quota":
+                    continue
+                r = parse_time(c.get("retry_at"))
+                if not r or r <= now:
+                    continue
+                model = (str(c.get("model_key") or "") if c.get("scope", "model") == "model" else "") or "*"
+                key = f["id"] + "|" + model
+                if key not in seen or r > seen[key] + 3600:      # a later reset time = a new exhaustion
+                    fresh.append((r, model))
+                seen[key] = max(r, seen.get(key, 0))
+            mine = {k.rpartition("|")[2]: r for k, r in seen.items() if k.rpartition("|")[0] == f["id"]}
+            if mine:
+                blocked[f["id"]] = mine
+            if fresh:
+                lines = [f"  {'全部模型' if m == '*' else m}：{when(r)} 恢复" for r, m in sorted(fresh)]
+                self.event("QUOTA", f"额度用完：{account_name(f)}",
+                           f"类型 {f.get('provider') or '?'}，这些模型的额度用完了：\n" + "\n".join(lines))
+        return blocked
+
+    def account_models(self, cid, deadline):
+        left = deadline - time.time()
+        if left < 1:                       # CPA is slow: never hold up the log watch for long
+            raise ft.Abort(f"一轮已超过 {ACCOUNT_DEADLINE} 秒")
+        d = self.api("GET", "/credentials/models?name=" + urllib.parse.quote(cid, safe=""),
+                     timeout=min(ACCOUNT_TIMEOUT, left))
+        models = d.get("models") if isinstance(d, dict) else d
+        if not isinstance(models, list):
+            raise ft.Abort("模型列表格式不认识")
+        return {str(m.get("id") if isinstance(m, dict) else m) for m in models}
+
+    def check_all_out(self, files, blocked, deadline):
+        """A model is out when every usable account of its provider that serves it is out of quota for it:
+        push once (with the earliest reset), and again when one of those accounts can serve it again.
+        Model lists are read only for providers with a blocked account or a model already out."""
+        usable = [f for f in files if not f.get("disabled") and not f.get("tos_appeal_url")]
+        out = self.st.d["all_out"]
+        wanted = {}
+        for f in usable:
+            for m in blocked.get(f["id"], {}):
+                wanted.setdefault(str(f.get("provider") or ""), set()).add(m)
+        for key in out:
+            p, _, m = key.partition("|")
+            wanted.setdefault(p, set()).add(m)
+        for p, models in sorted(wanted.items()):
+            accounts = [f for f in usable if str(f.get("provider") or "") == p]
+            served = {}
+            try:
+                for f in accounts:
+                    served[f["id"]] = self.account_models(f["id"], deadline)
+            except ft.Abort as exc:
+                log(f"读 {p} 账号的模型列表失败（{exc}），这次不判断「所有账号都用完」")
+                continue
+            if "*" in models:                      # a whole-account cooldown blocks every model it serves
+                models.discard("*")
+                for f in accounts:
+                    if "*" in blocked.get(f["id"], {}):
+                        models |= served[f["id"]]
+            for m in sorted(models):
+                key = p + "|" + m
+                serving = [f for f in accounts if m in served[f["id"]]]
+                left = [f for f in serving if not {m, "*"} & set(blocked.get(f["id"], {}))]
+                if serving and not left:
+                    if key not in out:
+                        resets = sorted((max(r for k, r in blocked[f["id"]].items() if k in (m, "*")), account_name(f))
+                                        for f in serving)
+                        out[key] = resets[0][0]
+                        self.event("ALL_OUT", f"{m}：所有账号的额度都用完了",
+                                   f"最早 {when(resets[0][0])} 恢复。各账号恢复时间：\n"
+                                   + "\n".join(f"  {n}：{when(r)}" for r, n in resets))
+                elif key in out and left:
+                    del out[key]
+                    self.event("RECOVERED", f"{m} 又能用了", "可用账号：" + "、".join(account_name(f) for f in left))
+                elif key in out:
+                    del out[key]
+                    log(f"{m} 已经没有能用它的账号（被停用或删除了），不再等它恢复")
+
     # ---- loop
     def resume_pending(self):
         now = time.time()
@@ -1045,6 +1242,11 @@ class Guard:
                     self.scan_new_logs()
             except Exception as exc:  # noqa: BLE001 - the daemon must survive anything
                 log(f"出错（已忽略，继续监听）：{exc.__class__.__name__}: {exc}")
+            if not self.a.dry_run:
+                try:
+                    self.check_accounts()
+                except Exception as exc:  # noqa: BLE001 - must not stop the log watch
+                    log(f"检查账号状态出错（已忽略）：{exc.__class__.__name__}: {exc}")
             time.sleep(self.a.poll)
 
 
@@ -1064,6 +1266,8 @@ def main():
     ap.add_argument("--reload-wait", type=float, default=6.0, help="写入规则后等几秒再验证")
     ap.add_argument("--rewrite-model", default="gpt-6-luna", help="把触发行翻译成中文用的模型（走 CPA，触发行放在用户消息里），默认 gpt-6-luna；可以用逗号隔开写多个，前一个连不上就用下一个；给空字符串就不处理触发行，只报告")
     ap.add_argument("--poll", type=float, default=5.0)
+    ap.add_argument("--account-poll", type=float, default=300,
+                    help="每隔几秒查一次账号状态（封号、额度用完），默认 300；0 = 不查")
     ap.add_argument("--notify-cmd", default="", help="通知命令（shell），环境变量 GUARD_KIND / GUARD_TITLE / GUARD_DETAIL")
     ap.add_argument("--no-apply", action="store_true", help="只报告，不改 CPA 的规则")
     ap.add_argument("--dry-run", action="store_true", help="只分析，不发任何请求，不改状态")
@@ -1086,14 +1290,16 @@ def main():
         print(json.dumps({"halted": g.st.d["halted"], "apply_disabled": g.st.d["apply_disabled"],
                           "unverified_rules": g.st.d["unverified"], "budget_left": g.budget.left(),
                           "cost_per_429": g.cost, "used_1h": g.budget.used(3600), "used_24h": g.budget.used(DAY),
-                          "pending": list(g.st.d["pending"]), "quiet_until": g.st.d["quiet_until"]},
+                          "pending": list(g.st.d["pending"]), "quiet_until": g.st.d["quiet_until"],
+                          "banned_accounts": list(g.st.d["banned"]), "models_all_out": list(g.st.d["all_out"])},
                          ensure_ascii=False, indent=1))
         return 0
     if a.resume:
-        g.st.refresh_flags()
-        g.st.d["halted"] = g.st.d["apply_disabled"] = None
-        g.st.d["resumed_at"] = time.time()
-        g.st.save()
+        with g.st.flag_lock():
+            g.st.reload()
+            g.st.d["halted"] = g.st.d["apply_disabled"] = None
+            g.st.d["resumed_at"] = time.time()
+            g.st.save()
         print("已清除停止标志（halted / apply_disabled）。")
         return 0
     if not a.dry_run:

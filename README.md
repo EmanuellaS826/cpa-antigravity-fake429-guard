@@ -522,6 +522,14 @@ python3 /root/find_trigger.py --log <日志路径> [--baseline <上一版>]
 
 不想手动找触发句时用它。它盯着 CPA 的 `error-*.log`，发现新的反重力假 429 就自己找触发行、写规则、验证，**全程不需要人决定**。人只会收到通知：`state/events.log`，配了邮件（`SMTP_HOST` 等）就发邮件，配了 `BARK_URL` 就推送到手机（Bark），两种可以同时用，也可以用 `--notify-cmd` 接别的通知。开始处理时推一条"发现假 429"，处理完推结果；假 429 还在出现、guard 却没去处理（同一提示刚处理过、排队中、预算用完、停止状态等）时，最多每 30 分钟推一条"假 429 还在出现"，所以一波 429 不会没有动静。需要人看的通知用 Bark 的"时效性通知"（专注模式下也会显示），所有通知都存进 Bark 历史；每次推送或发信成功、失败都会写进 guard 日志。
 
+另外它每 5 分钟读一次 CPA 的账号列表（管理接口 `GET /v8/management/credentials`，只读，不花 429 预算，403 停止测试时也照常运行；`--account-poll 秒数` 调间隔，`0` 关掉），每件事只推一次：
+
+- **账号被封**：CPA 给这个号显示谷歌的申诉链接（收到 403 `TOS_VIOLATION` 后才有），每个号推一次，附申诉链接，写明它在 CPA 里有没有停用；链接消失（申诉通过或重新登录过）再推一次"不再显示被停用"。
+- **单个号额度用完**：启用、没被封的号被 CPA 记了原因是 `quota` 的冷却（按模型的，或整个号的），推一次，列出哪些模型、几点恢复（服务器时间）。停用和被封的号不推（它们不接请求）。同一次用完不重复推：冷却记到恢复时间为止，CPA 重启忘掉冷却、之后又记回来也不算新的；恢复时间往后推了 1 小时以上才算又用完了一次。
+- **某个模型所有号都用完**：能用这个模型的号（启用、没被封、模型列表里有它）全都在额度冷却，推一次，写最早几点恢复和每个号的恢复时间；其中有号恢复后推"又能用了"。冷却里写的是上游模型名，例如用别名 `gemini-3.8-flash-high` 请求时通知里是 `gemini-3.8-flash-tiered`。CPA 重启清空冷却时不会误报"又能用了"，代价是额度提前恢复（例如用了重置卡）时要等原来的恢复时间才会推。每个请求最多等 10 秒，一轮最多 25 秒，CPA 卡住时这一轮放弃，不耽误盯日志。
+
+装了 Lamplighter 插件（另一个 CPA 插件，也推单个号的额度提醒）的话，单个号额度用完会收到两条，这是我们服务器主人选的；"所有号都用完"和封号是 Lamplighter 没有或没认出来的（2026-11-30 fifth 被封，Lamplighter 没推）。
+
 ### 它怎么做（对着 `cpa_guard.py`）
 
 1. **只处理真的假 429**：日志里是上游的 `RESOURCE_EXHAUSTED`、不是 CPA 自己的"cooling down"、模型是反重力的（`--model-regex`），而且不是它自己发的测试请求。
@@ -554,9 +562,9 @@ python3 /root/find_trigger.py --log <日志路径> [--baseline <上一版>]
 
 邮件：`SMTP_HOST`、`SMTP_PORT`（465 用 SSL，587 用 STARTTLS，默认 465；一定加密，不会明文发密码）、`SMTP_USER`、`SMTP_PASS`（邮箱的授权码）、`MAIL_TO`（逗号隔开，默认发给 `SMTP_USER`），可选 `MAIL_FROM`。
 
-运行后的文件：`state/state.json`（预算、暂存的调查等）、`state/events.log`（所有结果）、`state/backups/`（每次改规则前的 `config.yaml` 和 `antigravity` 配置 JSON，各保留最近 10 个，权限 600）。
+运行后的文件：`state/state.json`（预算、暂存的调查、已推过的封号和额度提醒等）、`state/events.log`（所有结果）、`state/backups/`（每次改规则前的 `config.yaml` 和 `antigravity` 配置 JSON，各保留最近 10 个，权限 600）。
 
-常用命令：`python3 cpa_guard.py --status`（看预算、是否停止、自动改规则是否被停、有没有暂存的调查和没验证的规则）、`--resume`（清除 403 停止和"停止自动改规则"两个标志）、`--once 某个日志 --dry-run`（只分析不发请求，不改状态）、`--no-apply`（只报告不改规则）、`--hourly-budget` / `--daily-budget`（429 上限，默认 10 / 24 次上游命中）。
+常用命令：`python3 cpa_guard.py --status`（看预算、是否停止、自动改规则是否被停、有没有暂存的调查和没验证的规则、被封的号、所有号都用完的模型）、`--resume`（清除 403 停止和"停止自动改规则"两个标志）、`--once 某个日志 --dry-run`（只分析不发请求，不改状态）、`--no-apply`（只报告不改规则）、`--hourly-budget` / `--daily-budget`（429 上限，默认 10 / 24 次上游命中）、`--account-poll`（账号检查间隔，默认 300 秒）。
 
 ### 自己跑测试（不碰真实账号）
 
@@ -569,6 +577,7 @@ cd tests
 ./run.sh t3 '["This conversation is powered by"]' normal append fixtures/powered_by.txt    # PATCH 变追加：应停止自动改规则
 python3 resume_test.py r1 '["Alpha special trigger","Bravo special trigger"]' fixtures/two_triggers.txt 8   # 预算不够时暂存再恢复
 python3 recover_test.py                                                                     # 崩溃后撤回没验证的规则
+python3 account_watch_test.py                                                               # 封号、额度用完、所有号用完、恢复，各推一次
 ```
 
 `run.sh` 的参数：名字、触发词 JSON、`normal|tos`、管理接口行为（`replace` 正常 / `ignore` 不生效 / `append` 追加 / `dropwords` 删词替换 / `timeout` 报错但已写入 / `getfail` 读失败）、系统提示文件，后面可以再接 `cpa_guard.py` 的参数。环境变量 `REWRITER=echo` 让假翻译模型原样返回（模拟翻译失败），`REWRITER=down` 让 `gpt-6-luna` 返回 502（模拟过载；其他模型的翻译请求照常回答，和真实情况一样只看系统提示）。
@@ -579,4 +588,5 @@ python3 recover_test.py                                                         
 - 真实 CPA（8.0.76）：管理接口读规则、原样写回、`/v8/management/credentials`、清冷却接口都测过。
 - 真实使用（2026-11-17，Hermes + gemini-3.8-flash-high）：自动找到两处触发句（第 10 节最后一行），换成中文后触发文字和完整提示都返回 200。找全用了约 19 个 429（约 38 次上游命中），所以默认预算会让它分几个小时完成。
 - 邮件和安装脚本（2026-11-26，Debian 13、Python 3.13、CPA 8.1.2）：用本地假 SMTP 服务器（自签证书）测过 465 SSL、587 STARTTLS、多个收件人、证书不受信任时拒发、Bark 失败时 `--test-notify` 返回失败；`install.sh --check` 对真实 CPA 自动找到配置、地址、翻译模型和日志目录，管理密钥错、通知没填、翻译模型不存在都会停下并说明原因；用假 CPA 完整安装成系统服务，放进一个假 429 日志后服务自动修好并发出"发现假 429""已自动修好"两封邮件；再执行一次（升级）正常重启。没有用真实邮箱发过信。
+- 账号检查（2026-11-30，CPA 8.1.9）：`account_watch_test.py` 覆盖封号和解封、单号额度、CPA 重启忘掉冷却后不误报、模型列表读不到时不下结论、恢复、号被停用后的处理；对真实 CPA 不推送跑了一次，读出 2 个被封的号、4 个号的额度冷却和 2 个所有号都用完的模型，时间和管理页面一致，第二次检查没有重复。
 - 三轮代码审查的结论和修改见 `REVIEW.md`。
