@@ -596,3 +596,14 @@ python3 classify_test.py                                                        
 - 解封测试（2026-11-30）：测试覆盖时间点、同一时间点不重测、错过 3 小时以上不补、通过只推一次、结果不确定不推、只测反重力号、不调用任何会改账号的接口；对真实 CPA 测了两个停用中的被封号：fifth 返回 403 `TOS_VIOLATION`，主号 fabiochen826 返回 200（再用 `gemini-4-hydrogen-medium` 问一句，回答 "ok"），两个号测完都还是停用状态。
 - 额度真用完不调查（2026-11-30）：起因是当天 21:50 `gemini-4-carbon-high` 的 429 回复里写着 `Individual quota reached`，guard 还是发了一次对照请求才判定"真没额度"。`classify_test.py` 覆盖真额度、假 429、同一日志两种都有。
 - 三轮代码审查的结论和修改见 `REVIEW.md`。
+
+## 12. 被谷歌标"违规"的请求：viol_watch 和 viol_report（2026-12-08）
+
+谷歌在反重力的回复里带 `safetySignals`，其中某项是 `VIOLATIVE` 时 CPA（8.1.18 源码 `ObserveAntigravitySafetySignals`）只记一行 `safetySignals introspectionVerdicts=VIOLATIVE auth=某个号`：不记请求号，也不记内容。被标不等于封号（主号 3 天被标 87 次还能用），但想知道是什么内容被标，就要另外存原文。
+
+- **`viol_watch.py`（装在 CPA 服务器上，常驻）**：nginx 用 `mirror` 把发给 CPA 的每个请求复制一份给 `127.0.0.1:8319`，原文压缩放内存，最多 30 分钟、64MB，过期就丢。它同时读 CPA 的 `main.log` 和 nginx 专用访问日志（格式 `$msec $request_time $status $request_id "$uri"`）。CPA 日志一出现 `VIOLATIVE`，就找当时这个号上在跑的请求（CPA 日志里每个请求号对应用了哪个号、什么时候结束），按"结束时间和被标时间最接近"排序，前 3 个按路径、结束时间、耗时对上 nginx 的请求号，从内存里取原文，写成 `记录目录/日期/时间-信号-号.json.gz`。没被标的请求不落盘；记录超过 3 天自动删。不向 CPA 或谷歌发任何请求。
+  - 局限：只有请求，没有模型的回答；CPA 日志时间只到秒，第 1 个候选是"最可能"，不是确定；viol_watch 重启时内存里的原文会丢。
+  - 查看是否正常：`systemctl --user kill -s USR1 viol-watch`（root 用户级服务前加 `XDG_RUNTIME_DIR=/run/user/0`），日志里会打印内存里有多少请求、最近几个。
+- **`viol_report.py`（装在 newAPI 服务器上，每天 cron 跑一次）**：读推过来的记录，按结束时间、耗时、模型在 newAPI 日志里推测是哪个用户 / 令牌，生成汇总和每条记录的可读版（系统提示 + 最后 6 段对话），连同原始 JSON 打 zip 发邮件；一封超过约 15MB 拆成几封。没有新记录就不发。邮件账号从 `--smtp-env` 文件读。
+- 两台之间：CPA 服务器每天用一把专用 key `rsync` 推记录过去，newAPI 服务器的 `authorized_keys` 里这把 key 限定 `from=CPA 服务器 IP`、`restrict`、`command="rrsync -wo 收件目录"`，只能往那个目录写。
+- 测试情况（2026-12-08）：用当天真实 CPA 日志回放（不发请求），31 次被标都找到了候选，大部分第 1 个候选和被标在同一秒结束；nginx 的 `$request_id` 在 mirror 子请求和访问日志里一致（用不带 key 的 `/v1/models` 请求验证，返回 401）；装上后真实流量的请求原文进了内存；回放出的 8 条记录（没有原文）经 newAPI 对上用户后，真实发出一封邮件。
