@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Required Notice: Copyright EmanuellaS826 (https://github.com/EmanuellaS826/cpa-antigravity-fake429-guard)
-# PolyForm Noncommercial License 1.0.0, see LICENSE.md: noncommercial use only.
+# Copyright (c) 2026 EmanuellaS826 (https://github.com/EmanuellaS826/cpa-antigravity-fake429-guard)
+# SPDX-License-Identifier: MIT
 # cpa_guard 一键安装 / 升级（在 CPA 所在的服务器上，用 root 运行）。
 #   bash install.sh           检查 → 发测试通知 → 安装并启动 systemd 服务（已装过就是升级、重启）
 #   bash install.sh --check   只检查、发测试通知，不安装
@@ -28,10 +28,10 @@ fail() {
 echo "== 1/6 检查运行环境"
 [ "$(id -u)" = 0 ] || fail "要用 root 运行：sudo bash install.sh"
 PY=$(command -v python3) || fail "没有 python3。Debian/Ubuntu 先执行：apt-get install -y python3"
-"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 8))' || fail "python3 版本太旧，要 3.8 或更新"
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || fail "python3 版本太旧，要 3.9 或更新"
 command -v systemctl >/dev/null || fail "这台机器没有 systemd（systemctl），本脚本不支持"
-[ -f "$SRC/cpa_guard.py" ] && [ -f "$SRC/find_trigger.py" ] && [ -f "$SRC/guard.env.example" ] \
-    || fail "install.sh 旁边缺少 cpa_guard.py / find_trigger.py / guard.env.example，请下载完整的仓库"
+[ -f "$SRC/cpa_guard.py" ] && [ -f "$SRC/find_trigger.py" ] && [ -f "$SRC/viol_watch.py" ] && [ -f "$SRC/guard.env.example" ] \
+    || fail "install.sh 旁边缺少 cpa_guard.py / find_trigger.py / viol_watch.py / guard.env.example，请下载完整的仓库"
 if [ "$CHECK_ONLY" = 0 ] && [ "$SERVICE" = cpa-guard ] && [ -f /root/.config/systemd/user/cpa-guard.service ]; then
     fail "这台机器已经用旧办法（root 的用户级服务）装过 cpa_guard，再装会有两个同时运行。先让主人决定删掉哪一个"
 fi
@@ -189,9 +189,9 @@ eval "$DETECTED"
 
 echo "== 4/6 复制程序到 $INSTALL_DIR"
 if [ "$SRC" != "$INSTALL_DIR" ]; then
-    install -m 700 "$SRC/cpa_guard.py" "$SRC/find_trigger.py" "$INSTALL_DIR/"
+    install -m 700 "$SRC/cpa_guard.py" "$SRC/find_trigger.py" "$SRC/viol_watch.py" "$INSTALL_DIR/"
 fi
-ok "cpa_guard.py、find_trigger.py"
+ok "cpa_guard.py、find_trigger.py、viol_watch.py"
 
 echo "== 5/6 发测试通知"
 "$PY" "$INSTALL_DIR/cpa_guard.py" --cpa-dir "$CPA_DIR" --state-dir "$INSTALL_DIR/state" --test-notify \
@@ -233,8 +233,48 @@ if ! systemctl is-active --quiet "$SERVICE"; then
 fi
 ok "服务正在运行"
 
+if [ "${VIOL_WATCH:-}" = 1 ]; then
+    echo "== 另装 viol-watch（被谷歌标违规的请求存原文、每天发报告）"
+    NGINX_LOG=${VIOL_NGINX_LOG:-/var/log/nginx/cpa-violwatch.log}
+    [ -f "$NGINX_LOG" ] || fail "VIOL_WATCH='1'，但没有 nginx 的专用访问日志 $NGINX_LOG。先照仓库 README 第 12 节改 nginx（mirror 和 violwatch 日志），nginx -t && systemctl reload nginx，再运行本脚本"
+    [ -n "${SMTP_HOST:-}" ] || echo "  [提醒] 没填 SMTP_HOST：记录照样存，但不会每天发报告邮件"
+    if [ -n "${NEWAPI_URL:-}${NEWAPI_TOKEN:-}" ]; then
+        [ -n "${NEWAPI_URL:-}" ] && [ -n "${NEWAPI_TOKEN:-}" ] || fail "NEWAPI_URL 和 NEWAPI_TOKEN 要么都填，要么都不填"
+        (cd "$INSTALL_DIR" && "$PY" -c 'import os, viol_watch as v; v.NewApi(os.environ["NEWAPI_URL"], os.environ["NEWAPI_TOKEN"])._get({"p": 1, "page_size": 1})') >/dev/null \
+            || fail "用 NEWAPI_TOKEN 读 newAPI 日志失败（原因见上面）。令牌在 newAPI 的 个人 → 安全与访问 → 访问令牌 里创建，nap_ 开头，权限要有\"日志读取\"（log:read）"
+        ok "newAPI 日志能读，报告里会写是哪个用户"
+    fi
+    cat > /etc/systemd/system/viol-watch.service <<UNIT
+[Unit]
+Description=viol_watch: keep requests Google flags VIOLATIVE, mail a daily report
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=$ENVF
+ExecStart=$PY -u "$INSTALL_DIR/viol_watch.py" --cpa-log "$LOG_DIR/main.log" --nginx-log "$NGINX_LOG" --out "$INSTALL_DIR/viol-records" --report-at "${VIOL_REPORT_AT:-08:00}"
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable viol-watch >/dev/null 2>&1
+    systemctl restart viol-watch
+    sleep 3
+    if ! systemctl is-active --quiet viol-watch; then
+        journalctl -u viol-watch -n 20 --no-pager || true
+        fail "viol-watch 没能启动，原因见上面的日志"
+    fi
+    ok "viol-watch 正在运行"
+fi
+
 echo
 echo "安装完成。cpa_guard 会一直在后台运行，开机自动启动；发现假 429 会自己处理，并发通知。"
 echo "  看运行日志：  journalctl -u $SERVICE -f"
 echo "  看状态预算：  $PY $INSTALL_DIR/cpa_guard.py --state-dir $INSTALL_DIR/state --cpa-dir \"$CPA_DIR\" --status"
 echo "  处理记录：    $INSTALL_DIR/state/events.log"
+if [ "${VIOL_WATCH:-}" = 1 ]; then
+    echo "  违规记录：    $INSTALL_DIR/viol-records（日志：journalctl -u viol-watch -f）"
+fi

@@ -72,6 +72,15 @@ bash /root/cpa-antigravity-fake429-guard-main/install.sh
 
 主人说收到了，部署就完成了。
 
+## 可选：装 viol-watch（被谷歌标"违规"的请求存原文、每天发报告）
+
+主人说要装才做。它要改 nginx（CPA 那个站点的配置），**改之前先问主人同意**。
+
+1. 照 `README.md` 第 12 节"安装"那段，把三处配置加进 CPA 站点的 nginx 配置，然后执行 `nginx -t && systemctl reload nginx`。`nginx -t` 报错就把原配置改回去，告诉主人。
+2. 在 `guard.env` 里把 `VIOL_WATCH=''` 改成 `VIOL_WATCH='1'`。报告邮件用第 3 步填的邮箱，没填邮箱就只存记录。
+3. 主人用 newAPI、想知道是哪个用户发的：请主人在 newAPI 网页 个人 → 安全与访问 → 访问令牌 创建一个令牌，权限只勾"日志读取"，把令牌（`nap_` 开头）和 newAPI 网址给你，填进 `NEWAPI_TOKEN`、`NEWAPI_URL`。
+4. 再执行第 4 步。成功时会多显示 `viol-watch 正在运行`。
+
 ## 常见失败
 
 | 输出里的 `[失败]` 原因 | 怎么办 |
@@ -85,6 +94,8 @@ bash /root/cpa-antigravity-fake429-guard-main/install.sh
 | `连不上 CPA` | CPA 没在运行或地址不对。告诉主人 |
 | `没有 oauth → providers → antigravity 这一段` | 需要改 CPA 的 `config.yaml`，告诉主人（照仓库 `README.md` 第 3 节加） |
 | `已经用旧办法……装过 cpa_guard` | 告诉主人，等他决定 |
+| `没有 nginx 的专用访问日志` | nginx 还没照 README 第 12 节改好，或者没 reload。告诉主人 |
+| `用 NEWAPI_TOKEN 读 newAPI 日志失败` | 网址或令牌不对，或者令牌没勾"日志读取"。把上面那几行告诉主人，拿到新的后 AI 可以改 `NEWAPI_URL`、`NEWAPI_TOKEN` |
 | 其他 | 原样告诉主人 |
 
 脚本输出里的 `[提醒]` 不是失败，可以继续，但要转告主人。
@@ -107,7 +118,8 @@ cat /root/cpa-guard/state/events.log       # 历史处理记录
 
 ```bash
 systemctl disable --now cpa-guard
-rm /etc/systemd/system/cpa-guard.service
+systemctl disable --now viol-watch 2>/dev/null   # 没装 viol-watch 时这行什么也不做
+rm -f /etc/systemd/system/cpa-guard.service /etc/systemd/system/viol-watch.service
 systemctl daemon-reload
 rm -rf /root/cpa-guard /root/cpa-antigravity-fake429-guard-main
 ```

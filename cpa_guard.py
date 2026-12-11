@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Required Notice: Copyright EmanuellaS826 (https://github.com/EmanuellaS826/cpa-antigravity-fake429-guard)
-# PolyForm Noncommercial License 1.0.0, see LICENSE.md: noncommercial use only.
+# Copyright (c) 2026 EmanuellaS826 (https://github.com/EmanuellaS826/cpa-antigravity-fake429-guard)
+# SPDX-License-Identifier: MIT
 """cpa_guard: watch CPA error logs, find the system-prompt line behind an Antigravity
 fake 429, add a rule through CPA's management API and verify it. Run ON THE CPA SERVER.
 Python 3 standard library only; needs find_trigger.py in the same folder.

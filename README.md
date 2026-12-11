@@ -1,6 +1,6 @@
 # CPA 反重力（Antigravity）"假 429" 处理手册
 
-> **协议**：[PolyForm Noncommercial 1.0.0](LICENSE.md)（源码公开，不是开源）。个人、非营利用途可以看、用、改、转发，转发时要带上协议和 `Required Notice` 那一行；**任何商业用途都不允许**（拿去卖、放进收费服务、公司拿来赚钱等）。想商用请先联系作者 EmanuellaS826。
+> **协议**：[MIT](LICENSE)。可以随便用、改、转发、商用，只要保留 `LICENSE` 里的版权声明；作者不提供任何担保。
 
 整理日期：2026-11-17。适用：CLIProxyAPI（下称 CPA）8.0.72～8.0.78（8.0.77、8.0.78 只确认了规则还在、服务正常，没重测触发句），用反重力 OAuth 账号对外提供 Gemini 等模型，接 Hermes、AstrBot、omp、Claude Code、Codex 这类 agent 产品。
 
@@ -597,13 +597,50 @@ python3 classify_test.py                                                        
 - 额度真用完不调查（2026-11-30）：起因是当天 21:50 `gemini-4-carbon-high` 的 429 回复里写着 `Individual quota reached`，guard 还是发了一次对照请求才判定"真没额度"。`classify_test.py` 覆盖真额度、假 429、同一日志两种都有。
 - 三轮代码审查的结论和修改见 `REVIEW.md`。
 
-## 12. 被谷歌标"违规"的请求：viol_watch 和 viol_report（2026-12-08）
+## 12. 被谷歌标"违规"的请求：viol_watch（2026-12-08，12-11 起报告也并进来）
 
-谷歌在反重力的回复里带 `safetySignals`，其中某项是 `VIOLATIVE` 时 CPA（8.1.18 源码 `ObserveAntigravitySafetySignals`）只记一行 `safetySignals introspectionVerdicts=VIOLATIVE auth=某个号`：不记请求号，也不记内容。被标不等于封号（主号 3 天被标 87 次还能用），但想知道是什么内容被标，就要另外存原文。
+谷歌在反重力的回复里带 `safetySignals`，其中某项是 `VIOLATIVE` 时 CPA（8.1.18 源码 `ObserveAntigravitySafetySignals`）只记一行 `safetySignals introspectionVerdicts=VIOLATIVE auth=某个号`：不记请求号，也不记内容。被标不等于封号（主号 3 天被标 87 次还能用），但想知道是什么内容被标、是谁发的，就要另外存原文。
 
-- **`viol_watch.py`（装在 CPA 服务器上，常驻）**：nginx 用 `mirror` 把发给 CPA 的每个请求复制一份给 `127.0.0.1:8319`，原文压缩放内存，最多 30 分钟、64MB，过期就丢。它同时读 CPA 的 `main.log` 和 nginx 专用访问日志（格式 `$msec $request_time $status $request_id "$uri"`）。CPA 日志一出现 `VIOLATIVE`，就找当时这个号上在跑的请求（CPA 日志里每个请求号对应用了哪个号、什么时候结束），按"结束时间和被标时间最接近"排序，前 3 个按路径、结束时间、耗时对上 nginx 的请求号，从内存里取原文，写成 `记录目录/日期/时间-信号-号.json.gz`。没被标的请求不落盘；记录超过 3 天自动删。不向 CPA 或谷歌发任何请求。
-  - 局限：只有请求，没有模型的回答；CPA 日志时间只到秒，第 1 个候选是"最可能"，不是确定；viol_watch 重启时内存里的原文会丢。
-  - 查看是否正常：`systemctl --user kill -s USR1 viol-watch`（root 用户级服务前加 `XDG_RUNTIME_DIR=/run/user/0`），日志里会打印内存里有多少请求、最近几个。
-- **`viol_report.py`（装在 newAPI 服务器上，每天 cron 跑一次）**：读推过来的记录，按结束时间、耗时、模型在 newAPI 日志里推测是哪个用户 / 令牌，生成汇总和每条记录的可读版（系统提示 + 最后 6 段对话），连同原始 JSON 打 zip 发邮件；一封超过约 15MB 拆成几封。没有新记录就不发。邮件账号从 `--smtp-env` 文件读。
-- 两台之间：CPA 服务器每天用一把专用 key `rsync` 推记录过去，newAPI 服务器的 `authorized_keys` 里这把 key 限定 `from=CPA 服务器 IP`、`restrict`、`command="rrsync -wo 收件目录"`，只能往那个目录写。
-- 测试情况（2026-12-08）：用当天真实 CPA 日志回放（不发请求），31 次被标都找到了候选，大部分第 1 个候选和被标在同一秒结束；nginx 的 `$request_id` 在 mirror 子请求和访问日志里一致（用不带 key 的 `/v1/models` 请求验证，返回 401）；装上后真实流量的请求原文进了内存；回放出的 8 条记录（没有原文）经 newAPI 对上用户后，真实发出一封邮件。
+`viol_watch.py` 装在 CPA 那台服务器上，常驻，一个程序做完全部：
+
+- **存原文**：nginx 用 `mirror` 把发给 CPA 的每个请求复制一份给 `127.0.0.1:8319`，原文压缩放内存，最多 30 分钟、64MB，过期就丢。它同时读 CPA 的 `main.log` 和 nginx 专用访问日志（格式 `$msec $request_time $status $request_id "$uri"`）。CPA 日志一出现 `VIOLATIVE`，就找当时这个号上在跑的请求（CPA 日志里每个请求号对应用了哪个号、什么时候结束），按"结束时间和被标时间最接近"排序，前 3 个按路径、结束时间、耗时对上 nginx 的请求号，从内存里取原文，写成 `记录目录/日期/时间-信号-号.json.gz`。没被标的请求不落盘；记录超过 3 天自动删。不向 CPA 或谷歌发任何请求。
+- **每天发报告**：每天北京时间 08:00（`--report-at`、`--report-tz` 可改），把没发过的记录打包成 zip 发邮件：汇总、每条记录的可读版（系统提示 + 最后 6 段对话）、原始 JSON；一封超过约 15MB 拆成几封。没有新记录不发。邮件用和 cpa_guard 一样的 `SMTP_*`、`MAIL_TO` 环境变量；没填 `SMTP_HOST` 就只存记录。发信失败 1 小时后重试；程序停着错过了时间，启动后当天补发。发过哪些记在 `记录目录/report-state.json`。`--report-now` 立刻发一次，加 `--dry-run 文件.zip` 只生成包、不发信。
+- **对上 newAPI 用户（可选）**：填了 `NEWAPI_URL` 和 `NEWAPI_TOKEN` 时，发报告前按每条的结束时间读 newAPI 的使用日志（`GET /api/log/`，相近的时间段合成一次查询，每秒最多一次），按结束时间、耗时、模型推测是哪个用户 / 令牌。newAPI 可以在另一台服务器上，走它的网址。令牌在 newAPI 的"个人 → 安全与访问 → 访问令牌"里创建（`nap_` 开头），权限只要"日志读取"（`log:read`）；旧版的系统访问令牌 newAPI 已经停用（返回 `ACCESS_TOKEN_LEGACY_RETIRED`）。读失败时报告照发，汇总里写明原因。
+- 局限：只有请求，没有模型的回答；CPA 日志时间只到秒，第 1 个候选是"最可能"，不是确定；用户也是按时间推测的，不经过 newAPI 的客户端（例如我们直连 CPA 的 AstrBot）对不上用户；viol_watch 重启时内存里的原文会丢；不经过 nginx、直接连 CPA 端口的客户端抓不到原文。
+- 查看是否正常：`systemctl kill -s USR1 viol-watch`，日志里会打印内存里有多少请求、最近几个。
+
+**安装**：先改 nginx（CPA 那个站点），再在 `guard.env` 里填 `VIOL_WATCH='1'`（和可选的 `NEWAPI_URL`、`NEWAPI_TOKEN`、`VIOL_REPORT_AT`），运行 `bash install.sh`。nginx 要加的三处（`server` 外面一处，反代 CPA 的 `location` 里一处，再加一个 `location`）：
+
+```nginx
+log_format violwatch '$msec $request_time $status $request_id "$uri"';
+
+server {
+    # ……原来的配置……
+    location / {
+        # ……原来的 proxy_pass 等……
+        mirror /__viol_mirror;
+        mirror_request_body on;
+        access_log /var/log/nginx/access.log;
+        access_log /var/log/nginx/cpa-violwatch.log violwatch;
+    }
+
+    location = /__viol_mirror {
+        internal;
+        proxy_pass http://127.0.0.1:8319$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header X-Viol-Rid $request_id;
+        proxy_set_header Connection "";
+        proxy_set_header Upgrade "";
+        proxy_connect_timeout 1s;
+        proxy_send_timeout 5s;
+        proxy_read_timeout 5s;
+        access_log off;
+        error_log /var/log/nginx/cpa-violwatch-error.log crit;
+    }
+}
+```
+
+改完 `nginx -t && systemctl reload nginx`。
+
+- 测试情况（2026-12-08）：用当天真实 CPA 日志回放（不发请求），31 次被标都找到了候选，大部分第 1 个候选和被标在同一秒结束；nginx 的 `$request_id` 在 mirror 子请求和访问日志里一致（用不带 key 的 `/v1/models` 请求验证，返回 401）；装上后真实流量的请求原文进了内存。
+- 测试情况（2026-12-11，报告并进来以后）：用 12-10 的 14 条真实记录、假的 newAPI 接口（数据是真实 newAPI 日志）和假的发信函数：对上用户的结果和以前 newAPI 服务器上直接查数据库一致（8 条对上同一个用户，6 条没对上，是直连 CPA 的 AstrBot）；14 条合成 11 次查询；发信失败不记已发、1 小时内不重试；发过的不重发；当天发过后不再发，第二天 08:00 前不发；记录删掉后已发名单跟着清；令牌不对时报告照发，汇总写明 401。
