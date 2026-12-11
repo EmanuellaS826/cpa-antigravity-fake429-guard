@@ -20,7 +20,7 @@ reads CPA's credential list and pushes once per event: an account was suspended 
 (CPA shows an appeal link) or is no longer suspended; an account ran out of quota for some
 models (with the reset time); every account that serves a model is out of quota, and when
 that model can be used again. Suspended Antigravity accounts are tested at fixed times
-(--unban-check, default 00:00 and 06:00 Singapore time) with one tiny request sent straight to
+(--unban-check, default 00:00 Singapore time, once a day) with one tiny request sent straight to
 Google through CPA's management API, without enabling the credential; a pass is pushed once.
 
 Rules are only ever appended to oauth.providers.antigravity.sensitive-patterns-replace
@@ -1099,7 +1099,7 @@ class Guard:
         self.check_bans(files)
         blocked = self.check_quota(files, now)
         self.check_all_out(files, blocked, deadline)
-        self.check_unban(files, now)       # last: twice a day it may take longer, the quota checks go first
+        self.check_unban(files, now)       # last: at each test time it may take longer, the quota checks go first
         self.save_state()
 
     def save_state(self):
@@ -1364,8 +1364,8 @@ def main():
     ap.add_argument("--poll", type=float, default=5.0)
     ap.add_argument("--account-poll", type=float, default=300,
                     help="每隔几秒查一次账号状态（封号、额度用完），默认 300；0 = 不查（解封测试也不做）")
-    ap.add_argument("--unban-check", default="00:00,06:00",
-                    help="每天几点测试被封的反重力号有没有解封（不启用它），逗号隔开，默认 00:00,06:00；空字符串 = 不测")
+    ap.add_argument("--unban-check", default="00:00",
+                    help="每天几点测试被封的反重力号有没有解封（不启用它），逗号隔开可写多个，默认 00:00（每天一次）；空字符串 = 不测")
     ap.add_argument("--unban-tz", default="Asia/Singapore", help="--unban-check 用的时区，默认 Asia/Singapore")
     ap.add_argument("--notify-cmd", default="", help="通知命令（shell），环境变量 GUARD_KIND / GUARD_TITLE / GUARD_DETAIL")
     ap.add_argument("--no-apply", action="store_true", help="只报告，不改 CPA 的规则")
