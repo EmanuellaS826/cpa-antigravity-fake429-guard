@@ -10,11 +10,27 @@
 2. **账号提醒**：号被封、单个号额度用完、某个模型所有号都用完、又能用了、每天测一次被封的号解封没有，都推到手机（Bark）或邮箱（第 11 节）。
 3. **违规记录（可选）**：谷歌把哪些请求标成"违规"、原文是什么、是 newAPI 的哪个用户发的，每天发一封报告邮件（第 12 节）。
 
-**安装**：用 root 登录服务器，执行下面这一行，跟着全屏界面一步步选（详见 [`DEPLOY.md`](DEPLOY.md)，里面也说了怎么固定版本）：
+**装之前先看这里**
+
+- **现在的状态**（2026-12-11）：
+  - 假 429 处理和账号提醒：在我们两台服务器上跑了几个星期，比较稳。
+  - 违规记录：12-11 才在我们服务器上跑起合并版，还没正式发出过报告。
+  - **安装脚本**：只在测试机（Docker、模拟的 systemd）里完整测过，**还没在真服务器上从头装过**。遇到问题请看日志，或者把屏幕上的报错发给作者。
+- **需要什么**：
+  - root 权限的 Linux 服务器，带 systemd，Python 3.9 以上；
+  - 同一台机器上已经在跑 CPA 8.1 以上，配了反重力账号，`config.yaml` 的 `remote-management` 下设了 `secret-key`（管理面板登录密码）；
+  - 至少一个通知渠道：Bark 地址，或者邮箱 SMTP 授权码。
+- **开违规记录还要**：CPA 前面有 nginx 反代。站点配置不常规时脚本不自动改，会把要加的几行打出来让你手动加。想在报告里看到 newAPI 的哪个用户发的，还要 newAPI 的访问令牌（只勾"查看日志"权限）。
+- **已经用旧办法装过**（root 的用户级服务 `~/.config/systemd/user/cpa-guard.service`）的机器，脚本会拒绝安装，免得两份同时运行。
+- 装好后以后 `bash /root/cpa-guard/install.sh` 打开菜单，可以升级、改设置、看状态、发测试通知、卸载。卸载只删它自己装的文件。
+
+**安装**：用 root 登录服务器，执行下面这一行，跟着全屏界面一步步选（方向键选、空格勾、回车确认；终端太小会自动改成一问一答）。装的是 GitHub 上的最新版，详见 [`DEPLOY.md`](DEPLOY.md)：
 
 ```bash
 (set -e; umask 077; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; export CPA_GUARD_REF=${CPA_GUARD_REF:-main}; curl -fsSL -o "$d/install.sh" "https://raw.githubusercontent.com/EmanuellaS826/cpa-antigravity-fake429-guard/$CPA_GUARD_REF/install.sh"; bash "$d/install.sh")
 ```
+
+**出问题怎么看**：`systemctl status cpa-guard`（在不在跑）、`journalctl -u cpa-guard -n 50`（最近的日志）、`bash /root/cpa-guard/install.sh` 里的"查看状态"。只想先试试、不装服务：下载仓库后 `bash install.sh --check`，只做检查和发一条测试通知。
 
 这份手册可以直接分享给朋友，里面没有任何密钥、IP 或个人信息。给 AI 维护者看的硬性规则在第 9 节，**AI 动手之前必须先读第 9 节**。
 
