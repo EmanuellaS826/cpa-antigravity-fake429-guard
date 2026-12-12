@@ -1,8 +1,20 @@
-# CPA 反重力（Antigravity）"假 429" 处理手册
+# cpa-guard：CPA 反重力守护（假 429 自动处理 + 账号提醒 + 违规记录）
 
 > **协议**：[MIT](LICENSE)。可以随便用、改、转发、商用，只要保留 `LICENSE` 里的版权声明；作者不提供任何担保。
 
-整理日期：2026-11-17。适用：CLIProxyAPI（下称 CPA）8.0.72～8.0.78（8.0.77、8.0.78 只确认了规则还在、服务正常，没重测触发句），用反重力 OAuth 账号对外提供 Gemini 等模型，接 Hermes、AstrBot、omp、Claude Code、Codex 这类 agent 产品。
+整理日期：2026-11-17（2026-12-11 并成一个项目）。适用：CLIProxyAPI（下称 CPA）8.0.72 及以后（我们在 8.1.20 上运行），用反重力 OAuth 账号对外提供 Gemini 等模型，接 Hermes、AstrBot、omp、Claude Code、Codex 这类 agent 产品。
+
+装在 CPA 那台服务器上，一个程序、一个服务、一份配置，做三件事：
+
+1. **自动处理"假 429"**：谷歌看到系统提示里某些句子会假装额度用完，它自己找出是哪句，写规则换成中文，验证好（第 11 节）。原理和手动处理方法在第 1～10 节。
+2. **账号提醒**：号被封、单个号额度用完、某个模型所有号都用完、又能用了、每天测一次被封的号解封没有，都推到手机（Bark）或邮箱（第 11 节）。
+3. **违规记录（可选）**：谷歌把哪些请求标成"违规"、原文是什么、是 newAPI 的哪个用户发的，每天发一封报告邮件（第 12 节）。
+
+**安装**：用 root 登录服务器，执行下面这一行，跟着全屏界面一步步选（详见 [`DEPLOY.md`](DEPLOY.md)，里面也说了怎么固定版本）：
+
+```bash
+(set -e; umask 077; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; export CPA_GUARD_REF=${CPA_GUARD_REF:-main}; curl -fsSL -o "$d/install.sh" "https://raw.githubusercontent.com/EmanuellaS826/cpa-antigravity-fake429-guard/$CPA_GUARD_REF/install.sh"; bash "$d/install.sh")
+```
 
 这份手册可以直接分享给朋友，里面没有任何密钥、IP 或个人信息。给 AI 维护者看的硬性规则在第 9 节，**AI 动手之前必须先读第 9 节**。
 
@@ -11,10 +23,11 @@
 | 文件 | 用途 |
 | --- | --- |
 | `README.md` | 本手册 |
-| `find_trigger.py` | 手动找触发句的脚本（第 6 节），只需要 Python 3，不用装任何东西 |
-| `cpa_guard.py` | 常驻服务器、自动处理假 429 的守护进程（第 11 节），需要和 `find_trigger.py` 放在同一个文件夹 |
-| `install.sh`、`guard.env.example` | `cpa_guard` 的一键安装 / 升级脚本和配置模板 |
-| `DEPLOY.md` | 给 AI 照做的 `cpa_guard` 部署步骤（用安装脚本，邮件通知） |
+| `cpa_guard.py` | 主程序，常驻服务器（第 11 节）；`find_trigger.py`、`viol.py` 是它的一部分，三个文件放在同一个文件夹 |
+| `find_trigger.py` | 找触发句的部分；也可以单独用来手动找（第 6 节），只需要 Python 3 |
+| `viol.py` | 违规记录的部分（第 12 节），用 `--viol` 打开 |
+| `install.sh`、`guard.env.example` | 安装 / 升级 / 修改设置 / 卸载（有界面），配置模板 |
+| `DEPLOY.md` | 安装步骤（人用界面；AI 照做的无界面步骤） |
 | `REVIEW.md` | `cpa_guard.py` 的设计取舍、三轮代码审查的结论和测试记录 |
 | `tests/` | 假 CPA 和回归测试脚本，不碰真实账号（第 11 节"自己跑测试"） |
 
@@ -554,16 +567,17 @@ python3 /root/find_trigger.py --log <日志路径> [--baseline <上一版>]
 
 ### 部署
 
-用安装脚本，步骤见 [`DEPLOY.md`](DEPLOY.md)（写给 AI 照做）。简单说：下载仓库，root 执行 `bash install.sh`；第一次会生成 `/root/cpa-guard/guard.env`（权限 600，模板是 `guard.env.example`），填好管理密钥和邮件（或 Bark）再执行一次。脚本会：
+用安装脚本，步骤见 [`DEPLOY.md`](DEPLOY.md)（人用全屏界面，AI 用 `--unattended`）。一行命令装好后，以后 `bash /root/cpa-guard/install.sh` 打开菜单：安装 / 升级、修改设置并重启、查看状态（设置里写的和服务实际在用的参数分开显示）、发测试通知、卸载。脚本会：
 
-1. 自动找 CPA 的 `config.yaml`、地址（`port`）、日志目录（正在运行的 CPA 打开的日志文件所在目录，其次是 `auth-dir/logs`），找不到或找到多个就停下，让人在 `guard.env` 里填 `CPA_DIR` / `LOG_DIR` / `CPA_BASE`。
+1. 自动找 CPA 的 `config.yaml`、地址（`port`）、日志目录（正在运行的 CPA 打开的日志文件所在目录，其次是 `auth-dir/logs`），找不到或找到多个就让人填 `CPA_DIR` / `LOG_DIR` / `CPA_BASE`。
 2. 用管理密钥读一次配置，确认密钥对、`oauth.providers.antigravity` 存在；用客户端密钥列模型，从 `deepseek-flash`、`gemini-3.8-flash-high` 里选 CPA 有的当翻译模型（或用 `REWRITE_MODEL`）。没有基础规则（第 3 节）或没设 `error-logs-max-files` 只提醒，不改 CPA 配置。
-3. 把 `cpa_guard.py`、`find_trigger.py` 复制到 `/root/cpa-guard/`，发一条测试通知（`--test-notify`，任一已配置的通知渠道失败就停下）。
-4. 写系统级服务 `/etc/systemd/system/cpa-guard.service`（`Restart=always`，开机自启），启动并确认在运行。再执行一次就是升级（`guard.env` 保留）。
+3. 把 `cpa_guard.py`、`find_trigger.py`、`viol.py` 先放到暂存目录，发一条测试通知（`--test-notify`，任一已配置的通知渠道失败就停下）。
+4. 写系统级服务 `/etc/systemd/system/cpa-guard.service`（`Restart=always`、`UMask=0077`，开机自启），换上新程序并启动，确认在运行；启动失败就换回旧程序和旧服务。再执行一次就是升级（`guard.env` 原样保留）。
+5. 开了违规记录时，确认 8319 端口是 cpa-guard 在听，才改 nginx（第 12 节）。
 
-`bash install.sh --check` 只做 1～3 步的检查和测试通知，不装服务。`guard.env` 里 `REPORT_ONLY='1'` 对应 `--no-apply`（只找、只报告，不改规则）；`HOURLY_BUDGET` / `DAILY_BUDGET` 默认 10 / 24。用旧办法（root 的用户级服务 `~/.config/systemd/user/cpa-guard.service`）装过的机器，脚本会拒绝安装，免得两个同时运行。
+`bash install.sh --check` 只做检查和测试通知，不装服务、不改 nginx。安装目录里有清单文件 `.cpa-guard-install`，卸载只删清单里的文件和它建的目录，目录里别的文件不动。`guard.env` 里 `REPORT_ONLY='1'` 对应 `--no-apply`（只找、只报告，不改规则）；`HOURLY_BUDGET` / `DAILY_BUDGET` 默认 10 / 24。用旧办法（root 的用户级服务 `~/.config/systemd/user/cpa-guard.service`）装过的机器，脚本会拒绝安装，免得两个同时运行。
 
-邮件：`SMTP_HOST`、`SMTP_PORT`（465 用 SSL，587 用 STARTTLS，默认 465；一定加密，不会明文发密码）、`SMTP_USER`、`SMTP_PASS`（邮箱的授权码）、`MAIL_TO`（逗号隔开，默认发给 `SMTP_USER`），可选 `MAIL_FROM`。
+邮件：`SMTP_HOST`、`SMTP_PORT`（465 用 SSL，587 用 STARTTLS，默认 465；一定加密，不会明文发密码）、`SMTP_USER`、`SMTP_PASS`（邮箱的授权码）、`MAIL_TO`（逗号隔开，默认发给 `SMTP_USER`），可选 `MAIL_FROM`。`MAIL_EVENTS='0'`：上面这些提醒只推 Bark、不发邮件，邮件只用来发第 12 节的违规日报（我们服务器就是这样）。
 
 运行后的文件：`state/state.json`（预算、暂存的调查、已推过的封号和额度提醒等）、`state/events.log`（所有结果）、`state/backups/`（每次改规则前的 `config.yaml` 和 `antigravity` 配置 JSON，各保留最近 10 个，权限 600）。
 
@@ -597,19 +611,22 @@ python3 classify_test.py                                                        
 - 额度真用完不调查（2026-11-30）：起因是当天 21:50 `gemini-4-carbon-high` 的 429 回复里写着 `Individual quota reached`，guard 还是发了一次对照请求才判定"真没额度"。`classify_test.py` 覆盖真额度、假 429、同一日志两种都有。
 - 三轮代码审查的结论和修改见 `REVIEW.md`。
 
-## 12. 被谷歌标"违规"的请求：viol_watch（2026-12-08，12-11 起报告也并进来）
+## 12. 违规记录：被谷歌标"违规"的请求（`--viol`，可选）
 
-谷歌在反重力的回复里带 `safetySignals`，其中某项是 `VIOLATIVE` 时 CPA（8.1.18 源码 `ObserveAntigravitySafetySignals`）只记一行 `safetySignals introspectionVerdicts=VIOLATIVE auth=某个号`：不记请求号，也不记内容。被标不等于封号（主号 3 天被标 87 次还能用），但想知道是什么内容被标、是谁发的，就要另外存原文。
+谷歌在反重力的回复里带 `safetySignals`，其中某项是 `VIOLATIVE` 时 CPA（8.1.18 源码 `ObserveAntigravitySafetySignals`）只记一行 `safetySignals introspectionVerdicts=VIOLATIVE auth=某个号`：不记请求号，也不记内容。被标不等于封号（主号 3 天被标 87 次还能用），但想知道是什么内容被标、是谁发的，就要另外存原文。2026-12-10 fifth 被封前，被标的请求里有写擦边角色卡、要生图的，这是查出来的。
 
-`viol_watch.py` 装在 CPA 那台服务器上，常驻，一个程序做完全部：
+它是 `cpa_guard.py` 的一部分（代码在 `viol.py`），加 `--viol` 打开，和自动处理假 429、账号提醒在同一个进程、同一个服务里跑（2026-12-08 起是单独的 `viol_watch.py` 加主服务器上的 `viol_report.py`，12-11 并进来）：
 
-- **存原文**：nginx 用 `mirror` 把发给 CPA 的每个请求复制一份给 `127.0.0.1:8319`，原文压缩放内存，最多 30 分钟、64MB，过期就丢。它同时读 CPA 的 `main.log` 和 nginx 专用访问日志（格式 `$msec $request_time $status $request_id "$uri"`）。CPA 日志一出现 `VIOLATIVE`，就找当时这个号上在跑的请求（CPA 日志里每个请求号对应用了哪个号、什么时候结束），按"结束时间和被标时间最接近"排序，前 3 个按路径、结束时间、耗时对上 nginx 的请求号，从内存里取原文，写成 `记录目录/日期/时间-信号-号.json.gz`。没被标的请求不落盘；记录超过 3 天自动删。不向 CPA 或谷歌发任何请求。
-- **每天发报告**：每天北京时间 08:00（`--report-at`、`--report-tz` 可改），把没发过的记录打包成 zip 发邮件：汇总、每条记录的可读版（系统提示 + 最后 6 段对话）、原始 JSON；一封超过约 15MB 拆成几封。没有新记录不发。邮件用和 cpa_guard 一样的 `SMTP_*`、`MAIL_TO` 环境变量；没填 `SMTP_HOST` 就只存记录。发信失败 1 小时后重试；程序停着错过了时间，启动后当天补发。发过哪些记在 `记录目录/report-state.json`。`--report-now` 立刻发一次，加 `--dry-run 文件.zip` 只生成包、不发信。
-- **对上 newAPI 用户（可选）**：填了 `NEWAPI_URL` 和 `NEWAPI_TOKEN` 时，发报告前按每条的结束时间读 newAPI 的使用日志（`GET /api/log/`，相近的时间段合成一次查询，每秒最多一次），按结束时间、耗时、模型推测是哪个用户 / 令牌。newAPI 可以在另一台服务器上，走它的网址。令牌在 newAPI 的"个人 → 安全与访问 → 访问令牌"里创建（`nap_` 开头），权限只要"日志读取"（`log:read`）；旧版的系统访问令牌 newAPI 已经停用（返回 `ACCESS_TOKEN_LEGACY_RETIRED`）。读失败时报告照发，汇总里写明原因。
-- 局限：只有请求，没有模型的回答；CPA 日志时间只到秒，第 1 个候选是"最可能"，不是确定；用户也是按时间推测的，不经过 newAPI 的客户端（例如我们直连 CPA 的 AstrBot）对不上用户；viol_watch 重启时内存里的原文会丢；不经过 nginx、直接连 CPA 端口的客户端抓不到原文。
-- 查看是否正常：`systemctl kill -s USR1 viol-watch`，日志里会打印内存里有多少请求、最近几个。
+- **存原文**：nginx 用 `mirror` 把发给 CPA 的每个请求复制一份给 `127.0.0.1:8319`（`--viol-listen`），原文压缩放内存，最多 30 分钟、64MB、4096 个，过期就丢；单个请求超过 32MB 或同时在收的超过 4 个，只记请求、不存原文（记录里写明），免得占满 1GB 小机器的内存、拖垮假 429 处理。同时读 CPA 的 `main.log`（在 `--log-dir` 里）和 nginx 专用访问日志（`--viol-nginx-log`，格式 `$msec $request_time $status $request_id "$uri"`）。CPA 日志一出现 `VIOLATIVE`，就找当时这个号上在跑的请求（CPA 日志里每个请求号对应用了哪个号、什么时候结束），按"结束时间和被标时间最接近"排序，前 3 个按路径、结束时间、耗时对上 nginx 的请求号，从内存里取原文，gzip 压缩写成 `记录目录/日期/时间-信号-号.json.gz`（`--viol-dir`，默认 `/root/cpa-guard/viol-records`）。没被标的请求不落盘。不向 CPA 或谷歌发任何请求。违规记录这部分出错或起不来（例如端口被占、设置写错），只推一条 `VIOL_FAIL`，假 429 处理和账号提醒照常运行。
+- **存储上限**（都可以改）：
+  - 每条记录压缩后最多 5MB（`--viol-record-mb`）。超了就按顺序去掉，直到放得下：候选 2、3 的图片 → 所有图片 → 候选 2、3 的原文 → 候选 1 中间的对话（留开头和最后 20 段，再不行留 6 段）→ 候选 1 的原文。去掉了什么写在记录和报告里。图片是 base64，本身已经压缩过，gzip 压不动，大记录基本都是图片撑大的：12-09 一条 16MB 的记录，去掉候选 2 的 33 张图后是 335KB。
+  - 全部记录最多 200MB（`--viol-store-mb`），超了从最旧的删起；超过 72 小时的删掉（`--viol-keep-hours`）。每 10 分钟和每写一条都检查一次。
+- **每天发报告**：每天北京时间 08:00（`--viol-report-at`、`--viol-report-tz`），把没发过的记录打成**一个** zip 发**一封**邮件：`汇总.txt`、每条的可读版（`.md`，系统提示 + 最后 6 段对话）、原始记录（`.json.gz`，加起来最多 12MB，`--viol-mail-mb`，放不下的只附可读版，汇总里列出它们在服务器上的位置）。一次只读一条记录进内存。没有新记录不发。邮件用第 11 节的 `SMTP_*`、`MAIL_TO`（`MAIL_EVENTS='0'` 也照发）；没填邮件就只存记录。发出后配了 Bark 再推一句"昨天以来有 N 条请求被标了违规，主要是谁"；发信失败 1 小时后重试，当天第一次失败推一条"日报发不出去"。程序停着错过了时间，启动后当天补发。发过哪些记在 `记录目录/report-state.json`。`python3 cpa_guard.py --viol-report-now` 立刻发一次，加 `--viol-dry-run 文件.zip` 只生成包、不发信。
+- **对上 newAPI 用户（可选）**：填了 `NEWAPI_URL` 和 `NEWAPI_TOKEN` 时，发报告前按每条的结束时间读 newAPI 的使用日志（`GET /api/log/`，相近的时间段合成一次查询，每秒最多一次），按结束时间、耗时、模型推测是哪个用户 / 令牌。newAPI 可以在另一台服务器上，走它的网址。令牌在 newAPI 的"个人 → 安全与访问 → 访问令牌"里创建（`nap_` 开头），权限只勾"管理 → 日志 → 查看"（`log:read`）；旧版的系统访问令牌 newAPI 已经停用（返回 `ACCESS_TOKEN_LEGACY_RETIRED`）。请求头里带了自己的 `User-Agent`：newAPI 在 Cloudflare 后面时，默认的 `Python-urllib` 会被拦（错误 1010，2026-12-11 实测）。读失败时报告照发，汇总里写明原因。
+- 局限：只有请求，没有模型的回答；CPA 日志时间只到秒，第 1 个候选是"最可能"，不是确定；用户也是按时间推测的，不经过 newAPI 的客户端（例如我们直连 CPA 的 AstrBot）对不上用户；重启时内存里的原文会丢；不经过 nginx、直接连 CPA 端口的客户端抓不到原文。
+- 查看是否正常：`systemctl kill -s USR1 cpa-guard`，日志里会打印内存里有多少请求、最近几个（带 `[viol]` 的行都是这部分的）。
 
-**安装**：先改 nginx（CPA 那个站点），再在 `guard.env` 里填 `VIOL_WATCH='1'`（和可选的 `NEWAPI_URL`、`NEWAPI_TOKEN`、`VIOL_REPORT_AT`），运行 `bash install.sh`。nginx 要加的三处（`server` 外面一处，反代 CPA 的 `location` 里一处，再加一个 `location`）：
+**安装**：安装界面里选"打开违规记录"。它先装好并启动 cpa-guard，确认 8319 端口确实是它在听，才去改 nginx：找到反代 CPA 的站点，先备份再改，`nginx -t` 通过才 reload，不通过就改回去。站点配置不常规时（用 `include` 引进日志或反代设置、已经有别的 `mirror`、关了 `proxy_request_buffering`、`access_log off` 等），它不改，只把要加的几行打印出来让你手动加，手动加好后用"我已经手动配好 nginx"那一项（见 `DEPLOY.md`）。镜像只转发请求号、`User-Agent`、`Content-Type` 和请求体，不转发密钥、Cookie 等其他请求头。自己改的话，nginx 要加三处（`server` 外面一处，反代 CPA 的 `location` 里一处，再加一个 `location`）：
 
 ```nginx
 log_format violwatch '$msec $request_time $status $request_id "$uri"';
@@ -620,7 +637,7 @@ server {
         # ……原来的 proxy_pass 等……
         mirror /__viol_mirror;
         mirror_request_body on;
-        access_log /var/log/nginx/access.log;
+        access_log /var/log/nginx/access.log;    # 原来生效的 access_log 要照抄一遍，不然会被下一行顶掉
         access_log /var/log/nginx/cpa-violwatch.log violwatch;
     }
 
@@ -628,9 +645,10 @@ server {
         internal;
         proxy_pass http://127.0.0.1:8319$request_uri;
         proxy_http_version 1.1;
+        proxy_pass_request_headers off;
         proxy_set_header X-Viol-Rid $request_id;
-        proxy_set_header Connection "";
-        proxy_set_header Upgrade "";
+        proxy_set_header User-Agent $http_user_agent;
+        proxy_set_header Content-Type $content_type;
         proxy_connect_timeout 1s;
         proxy_send_timeout 5s;
         proxy_read_timeout 5s;
@@ -643,4 +661,5 @@ server {
 改完 `nginx -t && systemctl reload nginx`。
 
 - 测试情况（2026-12-08）：用当天真实 CPA 日志回放（不发请求），31 次被标都找到了候选，大部分第 1 个候选和被标在同一秒结束；nginx 的 `$request_id` 在 mirror 子请求和访问日志里一致（用不带 key 的 `/v1/models` 请求验证，返回 401）；装上后真实流量的请求原文进了内存。
-- 测试情况（2026-12-11，报告并进来以后）：用 12-10 的 14 条真实记录、假的 newAPI 接口（数据是真实 newAPI 日志）和假的发信函数：对上用户的结果和以前 newAPI 服务器上直接查数据库一致（8 条对上同一个用户，6 条没对上，是直连 CPA 的 AstrBot）；14 条合成 11 次查询；发信失败不记已发、1 小时内不重试；发过的不重发；当天发过后不再发，第二天 08:00 前不发；记录删掉后已发名单跟着清；令牌不对时报告照发，汇总写明 401。
+- 测试情况（2026-12-11，报告并进来以后）：用 12-10 的 14 条真实记录、假的 newAPI 接口（数据是真实 newAPI 日志）：对上用户的结果和以前在 newAPI 服务器上直接查数据库一致（8 条对上同一个用户，6 条没对上，是直连 CPA 的 AstrBot）；14 条合成 11 次查询；之后对真实 newAPI（在 Cloudflare 后面）用访问令牌查到了同一条日志。发信失败不记已发、1 小时内不重试、当天只推一次"发不出去"；发过的不重发；当天发过后不再发，第二天 08:00 前不发；记录删掉后已发名单跟着清；令牌不对时报告照发，汇总写明 401。
+- 测试情况（2026-12-11，并进 cpa_guard 以后）：在本机用假日志跑通整条链路（nginx 复制的请求进内存 → CPA 日志出现 VIOLATIVE → 写出记录，`Authorization` 头没存）；`cpa_guard.py --viol` 守护进程里假 429 监听和违规记录一起启动；真实的 16MB 记录按上限缩到 335KB（只去掉了候选 2 的图片），上限压得更小时依次去掉后面几项；清理时超过 72 小时的、过期的临时文件、超过总上限的最旧记录都删掉了，状态文件不动；小 VPS 上用 12-09 全部 114 条记录试打包：一次只读一条，进程最多占 254MB，zip 13MB。

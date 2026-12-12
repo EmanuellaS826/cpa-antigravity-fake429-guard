@@ -37,8 +37,10 @@ Usage:
   python3 cpa_guard.py --once LOG --dry-run # analyse one log, send nothing
   python3 cpa_guard.py --status             # budget, halted flag, pending work
   python3 cpa_guard.py --resume             # clear the halted / apply-disabled flags
+  python3 cpa_guard.py --viol --viol-report-now   # mail the violation report now (see viol.py)
 Keys: CPA_API_KEY (client key; read from config.yaml when unset), CPA_MGMT_KEY.
 Notifications: BARK_URL and/or SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, MAIL_TO, MAIL_FROM (see notify_mail).
+--viol saves requests flagged VIOLATIVE and mails a daily report even when MAIL_EVENTS=0 (Bark-only events).
 """
 
 import argparse
@@ -61,9 +63,12 @@ import subprocess
 import sys
 import time
 import zoneinfo
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import find_trigger as ft  # noqa: E402
+import viol  # noqa: E402
+from viol import env, log_line as log  # noqa: E402
 
 DAY = 86400
 DEDUP_SECONDS = 6 * 3600       # same system prompt is not investigated again for this long
@@ -108,10 +113,6 @@ class TranslatorDown(ft.Abort):
     """The translation model could not be reached (HTTP error, overload, timeout): retry later."""
 
 
-def log(msg):
-    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
-
-
 # ------------------------------------------------------------------- state
 
 class State:
@@ -121,9 +122,7 @@ class State:
                   "known": {}, "rules": [], "attempts": {}, "cap_notified": {}, "unverified": [],
                   "last_start": 0, "quiet_until": 0, "resumed_at": 0, "reminded_at": 0,
                   "banned": {}, "quota_seen": {}, "all_out": {}, "unban_slot": "", "unban_ok": {}}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                self.d.update(json.load(fh))
+        self.reload()
 
     def refresh_flags(self):
         """--resume runs in another process and edits the file; pick that up."""
@@ -185,13 +184,8 @@ class Budget:
 
 # ----------------------------------------------------------------- helpers
 
-def read_text(path):
-    with open(path, encoding="utf-8") as fh:
-        return fh.read()
-
-
-def read_text_lossy(path):
-    with open(path, encoding="utf-8", errors="replace") as fh:
+def read_text(path, errors="strict"):
+    with open(path, encoding="utf-8", errors=errors) as fh:
         return fh.read()
 
 
@@ -217,16 +211,11 @@ def re2_escape(s):
 
 
 def line_pattern(line):
-    """Go-RE2 whole-line delete regex; digit runs and blanks are generalised (ASCII only,
-    because RE2's \\d and \\s are ASCII while Python's are not)."""
-    parts = re.split(r"([0-9]+|[ \t]+)", line.strip())
-    body = "".join("[0-9]+" if p[0] in "0123456789" else ("[ \\t]+" if p[0] in " \t" else re2_escape(p))
-                   for p in parts if p)
-    return "(?m)^[ \\t]*" + body + "[ \\t]*\\r?$\\n?"
+    return "(?m)^[ \\t]*" + sentence_pattern(line) + "[ \\t]*\\r?$\\n?"
 
 
 def sentence_pattern(sentence):
-    """Go-RE2 regex for one sentence inside a line (not anchored), blanks and digit runs generalised."""
+    """Go-RE2 fragment; generalise ASCII digits and blanks only (unlike Python's Unicode \\d and \\s)."""
     parts = re.split(r"([0-9]+|[ \t]+)", sentence.strip())
     return "".join("[0-9]+" if p[0] in "0123456789" else ("[ \\t]+" if p[0] in " \t" else re2_escape(p))
                    for p in parts if p)
@@ -328,7 +317,7 @@ FAKE_429_MESSAGE = "Resource has been exhausted"
 def classify(path):
     """('tos', None) | ('fake429', (system, model, url, tool names)) | (None, None). Looks only at the response part."""
     try:
-        text = read_text_lossy(path)
+        text = read_text(path, errors="replace")
     except OSError:
         return None, None
     head, sep, rest = text.partition("=== REQUEST BODY ===")
@@ -361,14 +350,10 @@ def first_line(system):
 
 
 def notify(kind, title, detail):
-    """Send to every configured channel: Bark (BARK_URL) and e-mail (SMTP_HOST ...).
-    Success and failure are both logged, so a missed alert can be traced.
-    Returns True when at least one channel accepted the message."""
+    """Try every enabled channel; return True if any accepted. VIOL already went by mail."""
     title = "CPA 守护：" + title
-    ok = False
-    if os.environ.get("BARK_URL", "").strip():
-        ok = notify_bark(kind, title, detail[:3000] or kind) or ok
-    if os.environ.get("SMTP_HOST", "").strip():
+    ok = bool(env("BARK_URL")) and notify_bark(kind, title, detail[:3000] or kind)
+    if kind != "VIOL" and env("SMTP_HOST") and env("MAIL_EVENTS") != "0":
         ok = notify_mail(kind, title, detail or kind) or ok
     return ok
 
@@ -393,14 +378,14 @@ def notify_bark(kind, title, body):
     return True
 
 
-def notify_mail(kind, subject, body):
+def notify_mail(kind, subject, body, attachment=None, filename=None):
     """E-mail through SMTP. Env: SMTP_HOST, SMTP_PORT (465 = SSL, anything else = STARTTLS; default 465),
     SMTP_USER, SMTP_PASS, MAIL_TO (comma-separated; default SMTP_USER), MAIL_FROM (default SMTP_USER).
-    TLS is always required, so the password never travels in clear text."""
+    TLS is always required, so the password never travels in clear text. `attachment` (bytes) goes as a zip."""
     host = os.environ["SMTP_HOST"].strip()
-    user = os.environ.get("SMTP_USER", "").strip()
-    sender = os.environ.get("MAIL_FROM", "").strip() or user
-    to = [x.strip() for x in (os.environ.get("MAIL_TO", "").strip() or user).split(",") if x.strip()]
+    user = env("SMTP_USER")
+    sender = env("MAIL_FROM") or user
+    to = [x.strip() for x in (env("MAIL_TO") or user).split(",") if x.strip()]
     if not sender or not to:
         log("邮件通知失败：SMTP_USER（或 MAIL_FROM / MAIL_TO）没填")
         return False
@@ -411,13 +396,16 @@ def notify_mail(kind, subject, body):
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain=sender.rpartition("@")[2] or None)
     msg.set_content(f"{body}\n\n--\ncpa_guard @ {socket.gethostname()}\n")
+    if attachment is not None:
+        msg.add_attachment(attachment, maintype="application", subtype="zip", filename=filename)
     try:
-        port = int(os.environ.get("SMTP_PORT", "").strip() or 465)
+        port = int(env("SMTP_PORT") or 465)
+        timeout = 120 if attachment else 30
         ctx = ssl.create_default_context()
         if port == 465:
-            server = smtplib.SMTP_SSL(host, port, timeout=30, context=ctx)
+            server = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx)
         else:
-            server = smtplib.SMTP(host, port, timeout=30)
+            server = smtplib.SMTP(host, port, timeout=timeout)
         with server:
             if port != 465:
                 server.starttls(context=ctx)
@@ -433,8 +421,8 @@ def notify_mail(kind, subject, body):
 
 NOTIFY_KINDS = {"FIXED", "FOUND", "PARTIAL", "MANUAL", "HALT", "GENUINE", "INCONCLUSIVE", "ROLLED_BACK",
                 "ROLLBACK", "PAUSE", "TEST", "DETECT", "STILL",
-                "BANNED", "UNBANNED", "UNBAN_OK", "QUOTA", "ALL_OUT", "RECOVERED"}
-CALM_KINDS = {"FIXED", "TEST", "DETECT", "UNBANNED", "UNBAN_OK", "QUOTA", "RECOVERED"}   # informational; everything else needs attention
+                "BANNED", "UNBANNED", "UNBAN_OK", "QUOTA", "ALL_OUT", "RECOVERED", "VIOL", "VIOL_FAIL"}
+CALM_KINDS = {"FIXED", "TEST", "DETECT", "UNBANNED", "UNBAN_OK", "QUOTA", "RECOVERED", "VIOL"}   # informational; everything else needs attention
 STATUS_TITLE = {"fixed": "已自动修好", "found": "找到触发句（只报告，没改规则）", "partial": "修好了一部分",
                 "manual": "找到触发句，但没法自动处理", "genuine": "不是提示词问题（账号可能真没额度）",
                 "inconclusive": "这次没查出结果", "rolled_back": "规则没加成，已撤回", "deferred": "推迟"}
@@ -1372,12 +1360,24 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只分析，不发任何请求，不改状态")
     ap.add_argument("--once", metavar="LOG", help="只处理这一个日志然后退出")
     ap.add_argument("--status", action="store_true")
-    ap.add_argument("--test-notify", action="store_true", help="发一条测试通知（Bark / 邮件）然后退出")
+    ap.add_argument("--test-notify", action="store_true", help="测试所有已配置的通知渠道（Bark / 邮件，不受 MAIL_EVENTS=0 影响）然后退出")
     ap.add_argument("--resume", action="store_true", help="人工确认没事后，清除停止标志（403 之后、管理接口异常之后）")
+    viol.add_arguments(ap)
     a = ap.parse_args()
     g = Guard(a)
+
+    viol_mail = partial(notify_mail, "VIOL")
+    if a.viol_dry_run and not a.viol_report_now:
+        print("--viol-dry-run 要和 --viol-report-now 一起用")
+        return 2
+    if a.viol_report_now:
+        try:
+            reporter = viol.make_reporter(a, viol_mail, g.event)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        return 0 if reporter.run(dry_run=a.viol_dry_run) else 1
     if a.test_notify:
-        channels = [n for n in ("BARK_URL", "SMTP_HOST") if os.environ.get(n, "").strip()]
+        channels = [n for n in ("BARK_URL", "SMTP_HOST") if env(n)]
         if not channels:
             print("没有配置任何通知：在 guard.env 里填 SMTP_HOST 等（邮件）或 BARK_URL（Bark）。")
             return 1
@@ -1418,6 +1418,15 @@ def main():
             g.tos_seen = g.logs(settled=True)
         g.handle(a.once)
         return 0
+    if a.viol and not a.dry_run:
+        try:
+            viol.start(a, viol_mail, g.event)
+        except Exception as exc:  # 违规记录不能拖垮假 429 处理，连失败通知也可能写不出来
+            try:
+                g.event("VIOL_FAIL", "违规记录没能启动（假 429 处理和账号提醒照常运行）", f"{exc.__class__.__name__}: {exc}")
+            except Exception as notify_error:
+                with contextlib.suppress(OSError, ValueError):
+                    log(f"违规记录启动失败：{exc}；通知也失败了：{notify_error}")
     g.run()
     return 0
 
